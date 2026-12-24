@@ -82,6 +82,9 @@ pub(super) fn auth(
     }
 }
 
+/// The field manager openporch applies as.
+pub const FIELD_MANAGER: &str = "openporch";
+
 /// Calls one cluster's API.
 #[derive(Clone)]
 pub struct KubeClient {
@@ -109,24 +112,7 @@ impl KubeClient {
     /// A client for `access`. Refuses a server that is not `https://`, so
     /// credentials never travel in the clear.
     pub fn new(access: &ClusterAccess) -> Result<Self, DriverError> {
-        let url = reqwest::Url::parse(&access.server).map_err(|e| {
-            invalid(format!(
-                "the cluster server `{}` is not a URL: {e}",
-                access.server
-            ))
-        })?;
-        if url.scheme() != "https" {
-            return Err(invalid(format!(
-                "the cluster server `{}` must be an https:// URL",
-                access.server
-            )));
-        }
-        if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
-            return Err(invalid(format!(
-                "the cluster server `{}` must name a host and no user",
-                access.server
-            )));
-        }
+        check_server(&access.server)?;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .timeout(CALL_TIMEOUT)
@@ -200,6 +186,108 @@ impl KubeClient {
     pub async fn get(&self, path: &str) -> Result<KubeResponse, DriverError> {
         self.send(self.http.get(format!("{}{path}", self.server)), path)
             .await
+    }
+
+    /// `POST path` with a JSON body as field manager `openporch`, such as
+    /// creating a namespace. Unlike an apply, it never changes an object
+    /// that exists: that is a `409`.
+    pub async fn create(&self, path: &str, body: &Value) -> Result<KubeResponse, DriverError> {
+        let req = self
+            .http
+            .post(format!(
+                "{}{path}?fieldManager={FIELD_MANAGER}",
+                self.server
+            ))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        self.send(req, path).await
+    }
+
+    /// Server-side applies `object` at `path` as field manager `openporch`,
+    /// without forcing conflicts.
+    pub async fn apply(&self, path: &str, object: &Value) -> Result<KubeResponse, DriverError> {
+        self.apply_as(path, object, FIELD_MANAGER, false).await
+    }
+
+    /// Server-side applies `object` at `path` as `manager`.
+    pub(crate) async fn apply_as(
+        &self,
+        path: &str,
+        object: &Value,
+        manager: &str,
+        force: bool,
+    ) -> Result<KubeResponse, DriverError> {
+        let req = self
+            .http
+            .patch(format!(
+                "{}{path}?fieldManager={manager}&force={force}",
+                self.server
+            ))
+            .header("content-type", "application/apply-patch+yaml")
+            // JSON is YAML.
+            .body(object.to_string());
+        self.send(req, path).await
+    }
+
+    /// Makes the fields `openporch` set by creating `object` (at `path`)
+    /// fields it applied, so later applies own them; a create records its
+    /// fields as an update. Only while `object` is unchanged. `None` when
+    /// there is nothing to change.
+    pub async fn adopt_created_fields(
+        &self,
+        path: &str,
+        object: &Value,
+    ) -> Result<Option<KubeResponse>, DriverError> {
+        let Some(fields) = object["metadata"]["managedFields"].as_array() else {
+            return Ok(None);
+        };
+        let ours = |m: &Value| m["manager"] == FIELD_MANAGER && m["subresource"].is_null();
+        let applied = fields.iter().any(|m| ours(m) && m["operation"] == "Apply");
+        let updated = fields.iter().any(|m| ours(m) && m["operation"] == "Update");
+        if applied || !updated {
+            return Ok(None);
+        }
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                if ours(&m) && m["operation"] == "Update" {
+                    m["operation"] = "Apply".into();
+                }
+                m
+            })
+            .collect();
+        let patch = serde_json::json!([
+            {"op": "test", "path": "/metadata/resourceVersion",
+                "value": object["metadata"]["resourceVersion"]},
+            {"op": "replace", "path": "/metadata/managedFields", "value": fields},
+        ]);
+        let req = self
+            .http
+            .patch(format!(
+                "{}{path}?fieldManager={FIELD_MANAGER}",
+                self.server
+            ))
+            .header("content-type", "application/json-patch+json")
+            .body(patch.to_string());
+        self.send(req, path).await.map(Some)
+    }
+
+    /// `DELETE path`, only if the object still has `uid` when one is given,
+    /// with its dependents deleted in the background.
+    pub async fn delete(&self, path: &str, uid: Option<&str>) -> Result<KubeResponse, DriverError> {
+        let mut options = serde_json::json!({
+            "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background",
+        });
+        if let Some(uid) = uid {
+            options["preconditions"] = serde_json::json!({"uid": uid});
+        }
+        let req = self
+            .http
+            .delete(format!("{}{path}", self.server))
+            .header("content-type", "application/json")
+            .body(options.to_string());
+        self.send(req, path).await
     }
 
     /// Sends `req` with the credentials and reads a JSON body.
@@ -297,4 +385,30 @@ fn without_url(e: &reqwest::Error) -> String {
         source = s.source();
     }
     msg
+}
+
+/// Refuses a cluster server that is not an `https://` URL naming a host and
+/// no user.
+pub(crate) fn check_server(server: &str) -> Result<(), DriverError> {
+    let url = reqwest::Url::parse(server)
+        .map_err(|e| invalid(format!("the cluster server `{}` is not a URL: {e}", server)))?;
+    if url.scheme() != "https" {
+        return Err(invalid(format!(
+            "the cluster server `{}` must be an https:// URL",
+            server
+        )));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(format!(
+            "the cluster server `{server}` must have no query or fragment: openporch appends \
+             API paths to it"
+        )));
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(format!(
+            "the cluster server `{}` must name a host and no user",
+            server
+        )));
+    }
+    Ok(())
 }

@@ -895,3 +895,90 @@ async fn an_unknown_impact_permit_does_not_cover_a_replacement() {
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(driver.puts().last().unwrap().as_deref(), Some("fp-2"));
 }
+
+#[tokio::test]
+async fn a_workload_the_kubernetes_driver_cannot_run_fails_before_anything_runs() {
+    let s = server().await;
+    s.provisioning(Arc::default()).await;
+    s.created(
+        "/orgs/acme/resources/types/workload/classes",
+        json!({"id": "kubernetes"}),
+    )
+    .await;
+    for (id, ty, driver, inputs) in [
+        ("queues", "sqs", "openporch/echo", json!({})),
+        (
+            "k8s",
+            "workload",
+            "openporch/kubernetes",
+            json!({"values": {"server": "https://127.0.0.1:6443", "namespace": "shop-dev"},
+                "secret_refs": {"token": {"value": "t0ken"}}}),
+        ),
+    ] {
+        let criteria = if ty == "workload" {
+            json!([{"class": "kubernetes"}])
+        } else {
+            json!([{}])
+        };
+        s.created(
+            "/orgs/acme/resources/defs",
+            json!({"id": id, "type": ty, "driver_type": driver, "driver_inputs": inputs,
+                "criteria": criteria}),
+        )
+        .await;
+    }
+    let refused = [
+        // `Unsupported target` and `Unsupported trigger for the target`.
+        (
+            json!({"containers": {"jobs": {"image": "busybox"}},
+                "triggers": {"inbox": {"queue": {"resource": "inbox"}}}}),
+            "`inbox`",
+        ),
+        // `Function workload on Kubernetes`.
+        (
+            json!({"function": {"package": {"type": "zip", "artifact": "s3://b/k.zip?versionId=1",
+                "runtime": "python3.12", "handler": "app.handler"}}}),
+            "container workloads only",
+        ),
+        // `Developer requests host access`.
+        (
+            json!({"containers": {"jobs": {"image": "busybox"}},
+                "target": {"kubernetes": {"pod": {"hostNetwork": true}}}}),
+            "`target.kubernetes` is not valid",
+        ),
+    ];
+    for (spec, named) in refused {
+        let (status, delta) = s
+            .post(
+                "/orgs/acme/apps/shop/deltas",
+                &s.admin,
+                json!({"modules": {"add": {"jobs": {"class": "kubernetes",
+                    "externals": {"inbox": {"type": "sqs"}, "db": {"type": "postgres"}},
+                    "spec": spec}}}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{delta}");
+        let body = json!({"delta_id": delta["id"]});
+        let (status, b) = s.plan(body.clone()).await;
+        assert_error(status, &b, StatusCode::BAD_REQUEST, "API-003");
+        let message = b["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("cannot run on Kubernetes (`openporch/kubernetes`)")
+                && message.contains(named),
+            "{b}"
+        );
+        let mut deploy = body;
+        deploy["expected_generation"] = s.dev_generation().await;
+        let (status, b) = s
+            .post(&format!("{ENV_DEV}/deploys"), &s.admin, deploy)
+            .await;
+        assert_error(status, &b, StatusCode::BAD_REQUEST, "API-003");
+        assert!(
+            b["message"].as_str().unwrap_or_default().contains(named),
+            "{b}"
+        );
+    }
+    // Neither the queue nor the database was provisioned.
+    let (_, resources) = s.get(&format!("{ENV_DEV}/resources"), &s.admin).await;
+    assert_eq!(resources["resources"], json!([]), "{resources}");
+}

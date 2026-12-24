@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 openporch-core.workspace = true
+openporch-k8s.workspace = true
 aws-credential-types.workspace = true
 aws-sigv4.workspace = true
 base64.workspace = true

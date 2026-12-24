@@ -427,3 +427,124 @@ fn schedule_time_zones_are_iana_names() {
         assert!(e.0.contains("not an IANA time zone"), "{bad}: {e}");
     }
 }
+
+#[test]
+fn unresolved_placeholders_are_checked_once_resolved() {
+    let nightly = |cron: &str, tz: &str| {
+        web(json!({"triggers": {"nightly": {"schedule": {"cron": cron, "timezone": tz}}}}))
+    };
+    // Values that come from placeholders cannot be judged yet.
+    preflight_unresolved(&nightly("${values.cron}", "${values.tz}")).unwrap();
+    preflight_unresolved(&web(json!({"target": {"kubernetes": {
+        "pod": {"nodeSelector": {"zone": "${values.zone}"}}}}})))
+    .unwrap();
+    preflight_unresolved(&web(
+        json!({"service": {"ports": {"http": {"port": "${values.port}"}}}}),
+    ))
+    .unwrap();
+    assert!(preflight(&nightly("${values.cron}", "UTC")).is_err());
+    // What holds whatever they resolve to is still refused early.
+    let e = preflight_unresolved(&nightly("0 3 * *", "${values.tz}")).unwrap_err();
+    assert!(e.0.contains("Kubernetes does not accept"), "{e}");
+    let mut two = nightly("${values.cron}", "UTC");
+    two["triggers"]["weekly"] = json!({"schedule": {"cron": "0 3 * * 0"}});
+    let e = preflight_unresolved(&two).unwrap_err();
+    assert!(e.0.contains("2 schedules"), "{e}");
+    // A schema error elsewhere than at a placeholder is not deferred.
+    let mut broken = web(json!({"service": {"ports": {"http": {"port": "${values.port}"}}}}));
+    broken["containers"]["main"]["command"] = json!("not a list");
+    let e = preflight_unresolved(&broken).unwrap_err();
+    assert!(e.0.contains("not valid"), "{e}");
+    let e = preflight_unresolved(&web(json!({"target": {"kubernetes": {
+        "pod": {"labels": {"zone": "${values.zone}"}}, "replica": 2}}})))
+    .unwrap_err();
+    assert!(e.0.contains("`target.kubernetes` is not valid"), "{e}");
+    let mut function = web(json!({"variables": {"A": "${values.a}"}}));
+    function["function"] = json!({"runtime": "nodejs22.x"});
+    let e = preflight_unresolved(&function).unwrap_err();
+    assert!(e.0.contains("container workloads only"), "{e}");
+}
+
+#[test]
+fn checks_go_on_past_a_value_a_placeholder_stands_for() {
+    // The port waits on its placeholder; the queue trigger after it is
+    // still refused.
+    let e = preflight_unresolved(&web(json!({
+        "service": {"ports": {"http": {"port": "${values.port}"}}},
+        "triggers": {"jobs": {"queue": {"resource": "orders"}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("queue trigger"), "{e}");
+    // So is a reserved target key next to a placeholder value.
+    let e = preflight_unresolved(&web(json!({"target": {"kubernetes": {"pod": {
+        "labels": {"zone": "${values.zone}", "openporch.dev/app": "x"}}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("may not set"), "{e}");
+}
+
+#[test]
+fn render_checks_run_before_placeholders_resolve() {
+    let e = preflight_unresolved(&web(json!({
+        "variables": {"A": "${values.a}"},
+        "service": {"ports": {"http": {"port": 0}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("port"), "{e}");
+    // A check that fails on a placeholder's text waits for its value.
+    preflight_unresolved(&web(json!({"target": {"kubernetes": {"pod": {
+        "nodeSelector": {"zone": "${values.zone}"}}}}})))
+    .unwrap();
+    // A check that stops at a placeholder does not hide the ones after it.
+    let cron = json!({"triggers": {"nightly": {"schedule": {"cron": "${values.cron}"}}}});
+    preflight_unresolved(&web(cron.clone())).unwrap();
+    let mut bad = web(cron);
+    bad["containers"]["main"]["image"] = ".".into();
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
+    let mut bad = web(json!({"target": {"kubernetes": {"pod": {
+        "nodeSelector": {"zone": "${values.zone}"}}}}}));
+    bad["containers"]["main"]["image"] = ".".into();
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
+    // A placeholder file mode stands in as a mode.
+    let mut bad = web(json!({}));
+    bad["containers"]["main"]["files"] = json!({"/x": {"content": "a", "mode": "${values.mode}"}});
+    preflight_unresolved(&bad).unwrap();
+    bad["containers"]["second"] = json!({"image": "."});
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
+    // Only the placeholder stands in; the text around it is still checked.
+    let mut bad = web(json!({}));
+    bad["containers"]["main"]["files"] = json!({"/x": {"content": "a", "mode": "a${values.mode}"}});
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("mode"), "{e}");
+    // A placeholder number stands in too, so the fields beside it are checked.
+    let e = preflight_unresolved(&web(json!({"service": {"ports": {"http": {
+        "port": "${values.port}", "protocol": "SCTP"}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("SCTP"), "{e}");
+    preflight_unresolved(&web(json!({"service": {"ports": {"http": {
+        "port": "${values.port}"}}}})))
+    .unwrap();
+    // A placeholder in the Kubernetes fragment does not stop the checks of
+    // the containers.
+    let mut bad = web(json!({"target": {"kubernetes": {"service": {
+        "type": "${values.service_type}"}}}}));
+    preflight_unresolved(&bad).unwrap();
+    bad["containers"]["second"] = json!({"image": "."});
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
+    // An enumerated value stands in as one of its values.
+    let e = preflight_unresolved(&web(json!({"service": {"ports": {
+        "a": {"port": 80, "protocol": "${values.protocol}"},
+        "b": {"port": 81, "protocol": "SCTP"}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("SCTP"), "{e}");
+    // A placeholder in a key is never resolved, so its error stands.
+    let e = preflight_unresolved(&json!({"containers": {"${values.name}": {"image": "nginx"}}}))
+        .unwrap_err();
+    assert!(e.0.contains("${values.name}"), "{e}");
+    // Without placeholders, render checks run too.
+    let e = preflight_unresolved(&web(json!({
+        "service": {"ports": {"http": {"port": 0}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("port"), "{e}");
+}

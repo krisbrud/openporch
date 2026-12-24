@@ -165,12 +165,12 @@ none is open.
 
 | Scenario | Status | Verified by |
 |---|---|---|
-| Unsupported target | deferred | Kubernetes workloads, group 9 |
+| Unsupported target | covered | `crates/server/src/tests/plans.rs::a_workload_the_kubernetes_driver_cannot_run_fails_before_anything_runs` (a queue trigger next to a queue and a database: preview and deploy refuse it naming the trigger and driver, and no resource is provisioned) |
 | Database replacement | covered | `crates/engine/src/executor/tests.rs::a_replacement_needs_a_permit_for_its_plan`, `crates/server/src/tests/plans.rs::a_refused_driver_plan_shows_in_the_next_preview`, `crates/server/src/tests/plans.rs::a_replacement_found_while_running_needs_a_permit_for_that_plan` (only an update was previewed; the run's replacement is not applied, the deployment fails with `approval_required` naming the database, and its driver plan is recorded against that deployment and shown by the next preview) |
 | Inputs become resolvable later | covered | `crates/server/src/tests/plans.rs::a_replacement_found_while_running_needs_a_permit_for_that_plan` (the database's driver input is a DNS resource's output; the DNS resource finishes first and stays tracked with the failed attempt, the database is not mutated, and a permit issued from the next preview lets a new attempt apply the plan) |
 | Protected environment | covered | `crates/server/src/tests/plans.rs::destructive_permits_in_a_protected_environment_need_an_administrator` |
-| Pre-existing namespace | deferred | Kubernetes namespaces, group 9 |
-| Developer requests host access | deferred | `target.kubernetes` has no field for privileged pods, host mounts or service accounts, and unknown fields are refused (`crates/k8s/src/tests.rs::target_fragments_are_validated`); refusing before a deployment waits on the driver, task 9.3 |
+| Pre-existing namespace | covered | `crates/drivers/src/k8s/workload_tests.rs::real_adopted_namespace` (a namespace openporch did not create is refused until the definition sets `adopt_namespace: true`; the adopted UID is recorded as not owned and removal keeps the namespace; kind in CI) |
+| Developer requests host access | covered | `crates/server/src/tests/plans.rs::a_workload_the_kubernetes_driver_cannot_run_fails_before_anything_runs` (`target.kubernetes.pod.hostNetwork` refused before anything runs), `crates/k8s/src/tests.rs::target_fragments_are_validated` (no field for privileged pods, host mounts or service accounts; unknown fields refused) |
 | File escapes the run directory | covered | `crates/drivers/src/opentofu/tests.rs::inputs_are_checked_before_anything_runs`, `crates/drivers/src/opentofu/tests.rs::symlinks_cannot_lead_out_of_a_git_module` |
 | Dependency output reveals replacement | covered | `crates/server/src/tests/plans.rs::an_unknown_impact_permit_does_not_cover_a_replacement` (an `unknown`-impact permit bound to the attempt whose driver now plans a replacement is not used for it; the attempt fails and the replacement waits for a permit for that plan) |
 | Generation increments after acceptance | covered | `crates/store/src/sqlite_permits/tests.rs::a_bound_permit_authorizes_its_deployment_and_retries` |
@@ -231,16 +231,16 @@ none is open.
 |---|---|---|
 | Cluster reference | deferred | Group 9 |
 | EKS cluster | covered | `crates/drivers/src/k8s/tests.rs::eks_clusters_are_described_with_the_account_and_get_a_token` (against a fake EKS API; the token itself: `crates/drivers/src/k8s/tests.rs::eks_tokens_match_known_vectors`). A real EKS cluster joins with `just e2e-eks` (task 9.5) |
-| Namespace per environment | deferred | Group 9 |
-| Function workload on Kubernetes | deferred | The renderer's check refuses it (`crates/k8s/src/tests.rs::function_workloads_fail_preflight`); running that check before a deployment waits on the driver, task 9.3 |
-| Scheduled container | deferred | Rendering the CronJob is tested (`crates/k8s/tests/golden.rs::golden_files_are_current`, `crates/k8s/tests/golden/nightly.yaml`); applying it waits on task 9.3 |
+| Namespace per environment | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (a missing namespace is created with openporch's labels and its UID recorded in the driver's cookie), `crates/drivers/src/k8s/workload_tests.rs::real_adopted_namespace` (an existing one needs recorded adoption); kind in CI. The `k8s-namespace` template definition itself is exercised by the EKS example in task 9.5 |
+| Function workload on Kubernetes | covered | `crates/server/src/tests/plans.rs::a_workload_the_kubernetes_driver_cannot_run_fails_before_anything_runs`, `crates/k8s/src/tests.rs::function_workloads_fail_preflight` |
+| Scheduled container | covered | `crates/k8s/tests/golden.rs::golden_files_are_current` (`nightly.yaml`), `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (the CronJob is applied with schedule `0 3 * * *`, unsuspended, ready once applied, and removed with its workload; kind in CI) |
 | Render a web workload | covered | `crates/k8s/tests/golden.rs::golden_files_are_current` renders `crates/k8s/tests/golden/web.input.yaml` to `crates/k8s/tests/golden/web.yaml`: a Deployment whose env holds the plain value and a `secretKeyRef`, the Secret, and Service `web` from 80 to 8080 |
 | Service account injection | deferred | Group 9 |
-| Crash-looping container | deferred | Group 9 |
-| Remove a workload | deferred | Group 9 |
+| Crash-looping container | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (a container that exits fails after `deploy.timeout` with the pod's `CrashLoopBackOff` or exit code; kind in CI, with pods), `crates/drivers/src/k8s/workload_tests.rs::pod_status_tells_why_a_container_does_not_run` |
+| Remove a workload | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (removal deletes the Deployment, Service and Secret by recorded UID; the Service is pruned with a permit when ports go away; kind in CI), `crates/drivers/src/k8s/workload_tests.rs::pruning_needs_a_permit_for_the_plan` |
 | Read status | deferred | Group 9 |
 | Shared service account | deferred | Group 9 |
-| Field conflict | deferred | Group 9 |
+| Field conflict | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (another field manager owning `spec.replicas` makes the apply fail with `409` without forcing, and its value stays; kind in CI) |
 
 ## oidc-provider
 
@@ -419,7 +419,7 @@ none is open.
 | Image function | covered | `crates/core/src/workload/tests.rs::image_function`, `crates/cli/src/tests/deploys.rs::an_image_function_is_deployed_with_its_image_from_the_command_line` (a function's image is named `main`: `--image main=<ref>`), `crates/core/src/workload/tests.rs::deploy_time_image_is_required` |
 | Queue trigger on a dependency | covered | `crates/core/src/workload/tests.rs::queue_trigger_on_a_dependency`, `crates/core/src/graph/tests.rs::queue_trigger_dependency_is_in_the_graph`, `crates/engine/src/planner/tests/workloads.rs::a_lambda_class_workload_gets_its_resolved_document` |
 | Trigger names a missing resource | covered | `crates/core/src/workload/tests.rs::trigger_names_missing_resource` |
-| Unsupported trigger for the target | deferred | `openporch/kubernetes`, group 9 |
+| Unsupported trigger for the target | covered | `crates/server/src/tests/plans.rs::a_workload_the_kubernetes_driver_cannot_run_fails_before_anything_runs` (the error names the trigger `inbox` and `openporch/kubernetes`; no dependency is provisioned) |
 | Shared resource | covered | `crates/core/src/graph/tests.rs::shared_resource_is_one_node`, `crates/core/src/workload/tests.rs::private_and_shared_dependencies` |
 | Connection string | covered | `crates/core/src/workload/tests.rs::connection_string_is_translated_and_marked_secret` |
 | Unknown output | covered | `crates/core/src/workload/tests.rs::unknown_output_is_rejected` |
@@ -434,4 +434,4 @@ none is open.
 
 ## Totals
 
-274 scenarios: 248 covered, 10 manual, 16 deferred, 0 gaps.
+274 scenarios: 258 covered, 10 manual, 6 deferred, 0 gaps.

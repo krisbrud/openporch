@@ -215,12 +215,308 @@ struct ServiceTarget {
 pub fn preflight(spec: &Value) -> Result<Shape, RenderError> {
     let spec = parse(spec)?;
     target(&spec)?;
-    shape(&spec)
+    shape(&spec, true)
 }
+
+/// The checks of [`preflight`] that hold whatever the workload's
+/// placeholders (`${...}`) resolve to, for a workload not resolved yet. What
+/// depends on a placeholder's value is left to [`preflight`] once resolved.
+pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
+    if !unresolved(spec) {
+        preflight(spec)?;
+        return render_check(spec);
+    }
+    // What fails to parse only because of a placeholder is set aside, and
+    // the rest is still checked.
+    let Some((pruned, mut used)) = without_placeholder_errors::<Spec>(spec) else {
+        return parse(spec).map(|_| ());
+    };
+    let mut spec = parse(&pruned)?;
+    if let Some(t) = spec.target.as_mut()
+        && let Some(fragment) = t.get_mut("kubernetes")
+    {
+        // Keys and values that come from placeholders are checked once
+        // resolved; the rest of the fragment now.
+        strip_placeholders(fragment);
+    }
+    target(&spec)?;
+    shape(&spec, false)?;
+    // Rendering stops at its first error. One quoting a placeholder waits
+    // for its value: a stand-in value that passes that check takes its
+    // place, so the checks after it still run. When no stand-in passes, the
+    // rest waits too.
+    // The Kubernetes fragment's placeholders were set aside above, so its
+    // checks do not stop the render checks of everything else.
+    let mut spec = pruned;
+    if let Some(fragment) = spec.pointer_mut("/target/kubernetes") {
+        strip_placeholders(fragment);
+    }
+    for n in 1..=MAX_STAND_INS {
+        let e = match render_check(&spec) {
+            Ok(()) => return Ok(()),
+            // An error about a stand-in is about the placeholder it stands
+            // for, which waits for its value.
+            Err(e) if used.iter().any(|u| mentions(&e.0, u)) => return Ok(()),
+            Err(e) if !e.0.contains("${") => return Err(e),
+            Err(e) => e,
+        };
+        let Some(placeholder) = quoted_placeholder(&e.0) else {
+            return Ok(());
+        };
+        let mut passed = None;
+        for stand_in in stand_ins(n) {
+            let mut tried = spec.clone();
+            // Placeholders resolve only in values: one in a key stays as
+            // written, so the error is the spec's.
+            if !replace_strings(&mut tried, &placeholder, &stand_in) {
+                return Err(e);
+            }
+            match render_check(&tried) {
+                Ok(()) => return Ok(()),
+                Err(next) if next.0 != e.0 && !mentions(&next.0, &stand_in) => {
+                    passed = Some(tried);
+                    used.push(stand_in);
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        match passed {
+            Some(next) => spec = next,
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// What only rendering checks (ports, probes, names, files), with stand-ins
+/// for what the run supplies.
+fn render_check(spec: &Value) -> Result<(), RenderError> {
+    render(&Input {
+        app: "app",
+        env: "env",
+        workload: "workload",
+        namespace: "preflight",
+        deployment: None,
+        spec,
+        secret_paths: &[],
+        patches: &[],
+        hash_key: b"preflight",
+    })
+    .map(|_| ())
+}
+
+/// How many placeholders [`preflight_unresolved`] stands in for.
+const MAX_STAND_INS: usize = 32;
+
+/// Values to try for the `n`th placeholder that a render check stopped at:
+/// a name, a path, a quantity, a schedule, a time zone, a file mode, a
+/// number, a boolean, a port protocol and a probe scheme (every set of
+/// values rendering checks outside the Kubernetes fragment). Names and paths
+/// differ by `n`, so two placeholders never stand in as the same name.
+fn stand_ins(n: usize) -> [String; 10] {
+    [
+        format!("standin{n}"),
+        format!("/standin{n}"),
+        "1m".to_owned(),
+        "* * * * *".to_owned(),
+        "Etc/UTC".to_owned(),
+        "0644".to_owned(),
+        format!("{}", 1000 + n),
+        "true".to_owned(),
+        "TCP".to_owned(),
+        "HTTP".to_owned(),
+    ]
+}
+
+/// Whether an error message is about `stand_in` rather than the spec.
+fn mentions(message: &str, stand_in: &str) -> bool {
+    message.contains(&format!("`{stand_in}`")) || (stand_in.len() > 4 && message.contains(stand_in))
+}
+
+/// The first `${...}` an error message quotes.
+fn quoted_placeholder(message: &str) -> Option<String> {
+    let start = message.find("${")?;
+    let end = message[start..].find('}')?;
+    Some(message[start..=start + end].to_owned())
+}
+
+/// Replaces `placeholder` with `with` in every string value, keeping the
+/// text around it. Returns whether any was replaced.
+fn replace_strings(v: &mut Value, placeholder: &str, with: &str) -> bool {
+    match v {
+        Value::String(s) if s.contains(placeholder) => {
+            *s = s.replace(placeholder, with);
+            true
+        }
+        Value::Array(items) => {
+            items
+                .iter_mut()
+                .map(|i| replace_strings(i, placeholder, with))
+                .filter(|replaced| *replaced)
+                .count()
+                > 0
+        }
+        Value::Object(map) => {
+            map.values_mut()
+                .map(|i| replace_strings(i, placeholder, with))
+                .filter(|replaced| *replaced)
+                .count()
+                > 0
+        }
+        _ => false,
+    }
+}
+
+fn unresolved(v: &Value) -> bool {
+    v.to_string().contains("${")
+}
+
+/// `v` parsing as a `T` despite values that hold placeholders where a
+/// number or boolean goes (a port written as `${values.port}`): each is
+/// replaced by a stand-in number or `true` when that parses, so the fields
+/// beside it are still checked, and removed otherwise, with any required
+/// field such a removal left missing. Also returns the stand-ins used.
+/// `None` when it fails to parse for another reason.
+fn without_placeholder_errors<T: serde::de::DeserializeOwned>(
+    v: &Value,
+) -> Option<(Value, Vec<String>)> {
+    let fails_at = |v: &Value| {
+        serde_path_to_error::deserialize::<_, T>(v.clone())
+            .err()
+            .map(|e| e.path().to_string())
+    };
+    let mut current = v.clone();
+    let mut removed: Vec<Vec<Step>> = Vec::new();
+    let mut used = Vec::new();
+    for n in 0..256 {
+        let Err(e) = serde_path_to_error::deserialize::<_, T>(current.clone()) else {
+            return Some((current, used));
+        };
+        // The innermost value the error's path reaches.
+        let mut path = Vec::new();
+        let mut at = &current;
+        for segment in e.path().iter() {
+            let step = match segment {
+                serde_path_to_error::Segment::Map { key } => Step::Key(key.clone()),
+                serde_path_to_error::Segment::Seq { index } => Step::Index(*index),
+                _ => break,
+            };
+            match step.get(at) {
+                Some(n) => {
+                    at = n;
+                    path.push(step);
+                }
+                None => break,
+            }
+        }
+        let below_removed = removed.iter().any(|r| r.starts_with(&path));
+        if path.is_empty() || !(unresolved(at) || below_removed) {
+            return None;
+        }
+        if at.as_str().is_some_and(|s| s.contains("${")) {
+            let failed = e.path().to_string();
+            let stood_in = [Value::from(20000 + n), Value::from(true)]
+                .into_iter()
+                .find_map(|stand_in| {
+                    let mut tried = current.clone();
+                    set_at(&mut tried, &path, stand_in.clone());
+                    (fails_at(&tried).as_deref() != Some(failed.as_str()))
+                        .then_some((tried, stand_in))
+                });
+            if let Some((tried, stand_in)) = stood_in {
+                current = tried;
+                used.push(stand_in.to_string());
+                continue;
+            }
+        }
+        remove_at(&mut current, &path);
+        removed.push(path);
+    }
+    None
+}
+
+/// One step of a path into a JSON document.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+impl Step {
+    fn get<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        match self {
+            Step::Key(k) => v.get(k),
+            Step::Index(i) => v.get(i),
+        }
+    }
+}
+
+fn set_at(v: &mut Value, path: &[Step], value: Value) {
+    let mut at = v;
+    for step in path {
+        let next = match step {
+            Step::Key(k) => at.get_mut(k),
+            Step::Index(i) => at.get_mut(*i),
+        };
+        match next {
+            Some(n) => at = n,
+            None => return,
+        }
+    }
+    *at = value;
+}
+
+fn remove_at(v: &mut Value, path: &[Step]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut at = v;
+    for step in parents {
+        let next = match step {
+            Step::Key(k) => at.get_mut(k),
+            Step::Index(i) => at.get_mut(*i),
+        };
+        match next {
+            Some(n) => at = n,
+            None => return,
+        }
+    }
+    match (last, at) {
+        (Step::Key(k), Value::Object(m)) => {
+            m.remove(k);
+        }
+        (Step::Index(i), Value::Array(a)) if *i < a.len() => {
+            a.remove(*i);
+        }
+        _ => {}
+    }
+}
+
+/// Removes every map entry whose key or value holds a placeholder.
+fn strip_placeholders(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, v| !k.contains("${") && (v.is_object() || !unresolved(v)));
+            for v in m.values_mut() {
+                strip_placeholders(v);
+            }
+        }
+        Value::Array(a) => {
+            a.retain(|v| !unresolved(v) || v.is_object());
+            for v in a {
+                strip_placeholders(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+const NOT_VALID: &str = "the workload document is not valid";
 
 fn parse(spec: &Value) -> Result<Spec, RenderError> {
     let spec: Spec = serde_json::from_value(spec.clone())
-        .map_err(|e| RenderError(format!("the workload document is not valid: {e}")))?;
+        .map_err(|e| RenderError(format!("{NOT_VALID}: {e}")))?;
     if spec.function.as_ref().is_some_and(|f| !f.is_null()) {
         return err(
             "the Kubernetes driver supports container workloads only; this workload is a \
@@ -233,7 +529,9 @@ fn parse(spec: &Value) -> Result<Spec, RenderError> {
     }
 }
 
-fn shape(spec: &Spec) -> Result<Shape, RenderError> {
+/// `resolved` is false while placeholders may still stand in strings, whose
+/// values are then not checked.
+fn shape(spec: &Spec, resolved: bool) -> Result<Shape, RenderError> {
     let mut schedules: Vec<(&String, &ScheduleTrigger)> = Vec::new();
     let mut http = false;
     for (name, t) in &spec.triggers {
@@ -259,13 +557,17 @@ fn shape(spec: &Spec) -> Result<Shape, RenderError> {
                      to a container; use variables instead"
                 ));
             }
-            if let Err(why) = cron_schedule(&s.cron) {
+            let known = |v: &str| resolved || !v.contains("${");
+            if known(&s.cron)
+                && let Err(why) = cron_schedule(&s.cron)
+            {
                 return err(format!(
                     "schedule `{name}` has cron `{}`, which Kubernetes does not accept: {why}",
                     s.cron
                 ));
             }
             if let Some(tz) = &s.timezone
+                && known(tz)
                 && !time_zone(tz)
             {
                 return err(format!(
@@ -387,7 +689,7 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
     }
     let spec = parse(input.spec)?;
     let target = target(&spec)?;
-    let shape = shape(&spec)?;
+    let shape = shape(&spec, true)?;
     // The CronJob controller names each Job `<cronjob>-<11 characters>`.
     if matches!(shape, Shape::CronJob { .. }) && input.workload.len() > 52 {
         return err(format!(

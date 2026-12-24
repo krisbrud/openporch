@@ -24,15 +24,19 @@ use serde_json::{Map, Value, json};
 
 use crate::{DriverError, DriverOutputs, SecretMap};
 
+mod api;
 mod client;
 mod eks;
 mod static_cluster;
+mod workload;
 
 pub use client::{ClusterAccess, ClusterAuth, KubeClient};
 pub(crate) use eks::check_definition as check_eks_definition;
 pub use eks::{Eks, EksConfig, eks_token};
 pub use static_cluster::StaticCluster;
 pub(crate) use static_cluster::check_definition as check_static_definition;
+pub(crate) use workload::check_definition as check_workload_definition;
+pub use workload::{KubernetesWorkload, check_workload};
 
 /// The resource type the cluster drivers provision.
 const CLUSTER_TYPE: &str = "k8s-cluster";

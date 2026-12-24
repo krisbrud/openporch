@@ -56,7 +56,7 @@ pub fn call_timeout(
     }
 }
 
-fn parse_timeout(v: &Value) -> Option<Duration> {
+pub(crate) fn parse_timeout(v: &Value) -> Option<Duration> {
     let secs = match v {
         Value::Number(n) => match n.as_u64() {
             Some(n) => n,

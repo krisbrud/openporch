@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use openporch_core::catalog::{BUILTIN_DRIVERS, DriverTarget};
+use openporch_core::catalog::{BUILTIN_DRIVERS, DriverTarget, KUBERNETES_DRIVER};
 use openporch_engine::preview::{self, DriverPlan, Entry};
 use openporch_store::{
     EnvRecord, NewPermit, NewPlan, PermitBinding, PermitRecord, PermitStore, PlanRecord, Store,
@@ -357,6 +357,23 @@ pub(super) async fn preflight(
                 node.driver_type,
                 DriverTarget::of_type(ty).as_str()
             )));
+        }
+        // A workload the Kubernetes driver cannot run fails before anything
+        // runs, not when its turn comes. Placeholders are not resolved yet,
+        // so what depends on their values is checked when the driver runs.
+        if node.driver_type == KUBERNETES_DRIVER && ty == "workload" {
+            let spec = node
+                .params
+                .as_ref()
+                .and_then(|p| p.get("spec"))
+                .unwrap_or(&Value::Null);
+            openporch_drivers::k8s::check_workload(spec).map_err(|e| {
+                ApiError::invalid(format!(
+                    "workload `{}` cannot run on Kubernetes (`{KUBERNETES_DRIVER}`): {e}; \
+                     nothing changed",
+                    node.descriptor
+                ))
+            })?;
         }
     }
     let active = state.store.active_resources(org, &env.app, &env.id).await?;

@@ -38,6 +38,7 @@ impl DriverRegistry {
             Arc::new(Template::new()),
             Arc::new(StaticCluster::new()),
             Arc::new(Eks::new(EksConfig::from_env())),
+            Arc::new(crate::k8s::KubernetesWorkload::new()),
         ] {
             registry.drivers.insert(driver.info().id.clone(), driver);
         }
