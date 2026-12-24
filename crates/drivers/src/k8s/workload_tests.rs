@@ -1084,3 +1084,19 @@ async fn a_workload_is_not_moved_between_clusters() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_failure_names_the_pod_that_is_not_ready() {
+    let healthy = json!({"metadata": {"name": "web-1"}, "status": {
+        "conditions": [{"type": "Ready", "status": "True"}],
+        "containerStatuses": [{"name": "main", "state": {"running": {}},
+            "lastState": {"terminated": {"reason": "Completed", "exitCode": 0}}}]}});
+    let crashing = json!({"metadata": {"name": "web-2"}, "status": {
+        "conditions": [{"type": "Ready", "status": "False"}],
+        "containerStatuses": [{"name": "main",
+            "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}});
+    let pods = json!({"items": [healthy, crashing]});
+    let (pod, status) = failing_pod(&pods).unwrap();
+    assert_eq!(pod["metadata"]["name"], "web-2");
+    assert!(status.contains("CrashLoopBackOff"), "{status}");
+}

@@ -1073,8 +1073,7 @@ impl KubernetesWorkload {
         let name = deployment["metadata"]["name"].as_str().unwrap_or_default();
         let mut message = format!("Deployment `{name}` {reason}");
         if let Ok(res) = client.get(&pods_path(inventory, deployment)).await
-            && let Some(pod) = res.body["items"].as_array().and_then(|p| p.first())
-            && let Some(status) = pod_status(pod)
+            && let Some((pod, status)) = failing_pod(&res.body)
         {
             message.push_str(&format!(
                 "; pod `{}`: {status}",
@@ -1408,6 +1407,25 @@ fn ready_pods(pods: &Value, desired: u64) -> Result<String, String> {
     }
     seen.sort();
     Ok(seen.join(" "))
+}
+
+/// The pod to explain a failure with, and its status: one that is not
+/// ready when there is one, so a healthy replica listed first does not hide
+/// a failing one.
+fn failing_pod(pods: &Value) -> Option<(&Value, String)> {
+    let items = pods["items"].as_array()?;
+    let ready = |p: &Value| {
+        p["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "Ready" && c["status"] == "True")
+    };
+    items
+        .iter()
+        .filter(|p| !ready(p))
+        .chain(items.iter().filter(|p| ready(p)))
+        .find_map(|p| pod_status(p).map(|s| (p, s)))
 }
 
 fn pod_status(pod: &Value) -> Option<String> {
