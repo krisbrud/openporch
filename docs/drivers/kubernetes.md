@@ -101,8 +101,13 @@ Removing the workload deletes the objects in its inventory, each only if it
 still has the recorded UID, with its dependents (ReplicaSets, pods, Jobs)
 deleted in the background. Without an inventory, the objects are found by
 their labels. The namespace is deleted afterwards only when openporch owns it,
-its UID matches, and nothing else is in it: objects the workload did not
-create, such as another workload's, keep it, and the run log names them.
+its UID matches, and nothing else is in it. Every namespaced kind the cluster
+serves that can be listed and deleted is checked, custom resources included,
+at each API group's preferred version. Objects the workload did not create,
+such as another workload's, keep it, and the run log names them. What
+Kubernetes puts in every namespace, events, and objects owned by another
+object in the namespace do not count. When discovery or a listing fails,
+emptiness cannot be shown, so the namespace is kept and the log says why.
 
 ## Testing
 

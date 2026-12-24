@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::api::{Kind, Kinds};
+use super::api::{self, Kind, Kinds};
 use super::client::{ClusterAccess, KubeClient, KubeResponse, auth};
 use super::{invalid, opt_str};
 use crate::{
@@ -34,20 +34,6 @@ const POLL: Duration = Duration::from_secs(3);
 
 /// The default for `deploy.timeout`.
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Kinds that can hold objects in a namespace openporch did not put there,
-/// checked before an owned namespace is deleted.
-const CHECKED_KINDS: [(&str, &str); 9] = [
-    ("apps/v1", "Deployment"),
-    ("apps/v1", "ReplicaSet"),
-    ("batch/v1", "CronJob"),
-    ("batch/v1", "Job"),
-    ("v1", "Service"),
-    ("v1", "ConfigMap"),
-    ("v1", "Secret"),
-    ("v1", "ServiceAccount"),
-    ("v1", "PersistentVolumeClaim"),
-];
 
 /// What the cookie records.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -813,45 +799,45 @@ impl KubernetesWorkload {
         inventory: &Inventory,
     ) -> Result<(), DriverError> {
         let ns = &inventory.namespace;
-        let mut others = Vec::new();
-        for (api_version, kind) in CHECKED_KINDS {
-            let k = self.kinds.resolve(client, api_version, kind).await?;
+        let keep = |why: String| {
+            req.log.line(&format!(
+                "kept namespace `{ns}`: {why}; delete it yourself once nothing in it is needed"
+            ));
+        };
+        let kinds = match api::namespaced_kinds(client).await {
+            Ok(kinds) => kinds,
+            Err(why) => {
+                keep(format!(
+                    "could not list every kind the cluster serves ({why}), so it may hold \
+                     objects this workload did not create"
+                ));
+                return Ok(());
+            }
+        };
+        let mut items = Vec::new();
+        for k in kinds {
             let res = client.get(&k.collection(ns)).await?;
             if res.status == 404 {
                 continue;
             }
             if res.status != 200 {
-                return Err(answer(client, &format!("listing {kind}s in `{ns}`"), &res));
+                keep(format!(
+                    "listing {} `{}` failed with HTTP {}, so it may hold objects this \
+                     workload did not create",
+                    k.api_version, k.plural, res.status
+                ));
+                return Ok(());
             }
             for item in res.body["items"].as_array().into_iter().flatten() {
-                let name = item["metadata"]["name"].as_str().unwrap_or_default();
-                let uid = item["metadata"]["uid"].as_str().unwrap_or_default();
-                let being_deleted = inventory.objects.iter().any(|o| o.uid == uid)
-                    || item["metadata"]["deletionTimestamp"].is_string();
-                // What Kubernetes creates in every namespace, and what the
-                // workload's own controllers create, which goes with them.
-                let default = matches!(
-                    (kind, name),
-                    ("ConfigMap", "kube-root-ca.crt") | ("ServiceAccount", "default")
-                ) || item["type"] == "kubernetes.io/service-account-token";
-                let child = item["metadata"]["ownerReferences"]
-                    .as_array()
-                    .is_some_and(|refs| {
-                        refs.iter().any(|r| {
-                            let owner = r["uid"].as_str().unwrap_or_default();
-                            inventory.objects.iter().any(|o| o.uid == owner)
-                        })
-                    });
-                if !being_deleted && !default && !child {
-                    others.push(format!("{kind} `{name}`"));
-                }
+                items.push((k.plural.clone(), item.clone()));
             }
         }
+        let others = foreign(inventory, &items);
         if !others.is_empty() {
+            let mut others = others;
             others.truncate(5);
-            req.log.line(&format!(
-                "kept namespace `{ns}`: it holds objects this workload did not create ({}); \
-                 delete it yourself once they are no longer needed",
+            keep(format!(
+                "it holds objects this workload did not create ({})",
                 others.join(", ")
             ));
             return Ok(());
@@ -871,6 +857,49 @@ impl KubernetesWorkload {
             _ => Err(answer(client, &format!("deleting namespace `{ns}`"), &res)),
         }
     }
+}
+
+/// The objects in a namespace that keep it: everything except what Kubernetes
+/// creates in every namespace, the workload's own objects, and objects owned
+/// by another object in the namespace (the owner is judged instead).
+fn foreign(inventory: &Inventory, items: &[(String, Value)]) -> Vec<String> {
+    let uid = |item: &Value| {
+        item["metadata"]["uid"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let present: std::collections::HashSet<String> = items.iter().map(|(_, i)| uid(i)).collect();
+    let ours = |u: &str| inventory.objects.iter().any(|o| o.uid == u);
+    let services: Vec<&str> = inventory
+        .objects
+        .iter()
+        .filter(|o| o.kind == "Service")
+        .map(|o| o.name.as_str())
+        .collect();
+    let mut others = Vec::new();
+    for (plural, item) in items {
+        let name = item["metadata"]["name"].as_str().unwrap_or_default();
+        let being_deleted = ours(&uid(item)) || item["metadata"]["deletionTimestamp"].is_string();
+        let default = matches!(
+            (plural.as_str(), name),
+            ("configmaps", "kube-root-ca.crt") | ("serviceaccounts", "default")
+        ) || item["type"] == "kubernetes.io/service-account-token"
+            // The endpoints controller names these after the Service.
+            || (plural == "endpoints" && services.contains(&name));
+        let owned = item["metadata"]["ownerReferences"]
+            .as_array()
+            .is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    let owner = r["uid"].as_str().unwrap_or_default();
+                    ours(owner) || present.contains(owner)
+                })
+            });
+        if !being_deleted && !default && !owned {
+            others.push(format!("{plural} `{name}`"));
+        }
+    }
+    others
 }
 
 /// How far a Deployment is.

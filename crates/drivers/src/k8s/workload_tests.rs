@@ -592,17 +592,37 @@ async fn real_kubernetes_workload() {
     let kept = c.client.get(&base).await.unwrap().body;
     assert!(kept["metadata"]["deletionTimestamp"].is_null(), "{kept}");
 
-    // A namespace holding an object openporch did not create is kept.
-    let foreign = json!({"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": "someone-elses"}, "data": {"a": "b"}});
-    assert_eq!(
-        c.client
-            .create(&format!("{base}/configmaps"), &foreign)
-            .await
-            .unwrap()
-            .status,
-        201
-    );
+    // A namespace holding an object openporch did not create is kept, also
+    // when it is of a kind openporch knows nothing about.
+    let crd = json!({"apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.test.openporch.dev"},
+        "spec": {"group": "test.openporch.dev", "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object",
+                    "x-kubernetes-preserve-unknown-fields": true}}}]}});
+    let created = c
+        .client
+        .create(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            &crd,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(created.status, 201 | 409), "{}", created.body);
+    let widgets = format!("/apis/test.openporch.dev/v1/namespaces/{ns}/widgets");
+    let foreign = json!({"apiVersion": "test.openporch.dev/v1", "kind": "Widget",
+        "metadata": {"name": "someone-elses"}});
+    let mut made = 0;
+    for _ in 0..50 {
+        made = c.client.create(&widgets, &foreign).await.unwrap().status;
+        if made == 201 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(made, 201);
     assert!(matches!(
         driver.delete(&cron).await.unwrap(),
         DeleteOutcome::Deleted
@@ -621,7 +641,7 @@ async fn real_kubernetes_workload() {
     // Once only openporch's objects were in it, the last removal deletes
     // the namespace openporch created.
     c.client
-        .delete(&format!("{base}/configmaps/someone-elses"), None)
+        .delete(&format!("{widgets}/someone-elses"), None)
         .await
         .unwrap();
     let mut again = request("web", web(), c.values.clone(), c.secrets.clone());
@@ -711,4 +731,58 @@ async fn real_adopted_namespace() {
         .delete(&format!("/api/v1/namespaces/{ns}"), None)
         .await
         .unwrap();
+}
+
+#[test]
+fn every_namespaced_kind_that_can_be_listed_and_deleted_is_checked() {
+    let discovery = json!({"resources": [
+        {"name": "widgets", "namespaced": true, "verbs": ["list", "delete", "get"]},
+        {"name": "widgets/status", "namespaced": true, "verbs": ["list", "delete"]},
+        {"name": "clusterwidgets", "namespaced": false, "verbs": ["list", "delete"]},
+        {"name": "pods", "namespaced": true, "verbs": ["get", "list"]},
+        {"name": "events", "namespaced": true, "verbs": ["list", "delete"]},
+    ]});
+    let kinds = super::api::listable("example.com/v1", &discovery);
+    let names: Vec<_> = kinds.iter().map(|k| k.plural.as_str()).collect();
+    assert_eq!(names, ["widgets", "events"]);
+    assert_eq!(
+        kinds[0].collection("team"),
+        "/apis/example.com/v1/namespaces/team/widgets"
+    );
+    let core = super::api::listable("v1", &discovery);
+    assert!(core.iter().all(|k| k.plural != "events"));
+}
+
+#[test]
+fn only_objects_nobody_in_the_namespace_owns_keep_it() {
+    let inventory = Inventory {
+        namespace: "team".into(),
+        objects: vec![Owned {
+            api_version: "v1".into(),
+            kind: "Service".into(),
+            name: "api".into(),
+            uid: "svc".into(),
+        }],
+        ..Default::default()
+    };
+    let obj = |name: &str, uid: &str, owner: Option<&str>| {
+        let mut meta = json!({"name": name, "uid": uid});
+        if let Some(o) = owner {
+            meta["ownerReferences"] = json!([{"uid": o}]);
+        }
+        json!({"metadata": meta})
+    };
+    let items = vec![
+        ("services".to_owned(), obj("api", "svc", None)),
+        ("endpoints".to_owned(), obj("api", "ep", None)),
+        ("endpointslices".to_owned(), obj("api-x", "es", Some("svc"))),
+        ("configmaps".to_owned(), obj("kube-root-ca.crt", "ca", None)),
+        ("widgets".to_owned(), obj("mine", "w1", None)),
+        ("pods".to_owned(), obj("mine-0", "p1", Some("w1"))),
+        ("pods".to_owned(), obj("orphan", "p2", Some("gone"))),
+    ];
+    assert_eq!(
+        super::foreign(&inventory, &items),
+        ["widgets `mine`", "pods `orphan`"]
+    );
 }
