@@ -246,7 +246,9 @@ pub(crate) fn check_definition(
             continue;
         }
         let ok = match key.as_str() {
-            "server" => value.as_str().is_some_and(|s| !s.is_empty()),
+            "server" => value
+                .as_str()
+                .is_some_and(|s| super::client::check_server(s).is_ok()),
             "namespace" => value.as_str().is_some_and(dns_label),
             "cluster" | "ca_data" => value.is_null() || value.is_string(),
             "adopt_namespace" => value.is_null() || value.is_boolean(),
@@ -255,7 +257,10 @@ pub(crate) fn check_definition(
         };
         if !ok {
             return Err(match key.as_str() {
-                "server" => format!("`{ID}` input `server` must be the API server's URL"),
+                "server" => match value.as_str().map(super::client::check_server) {
+                    Some(Err(e)) => format!("`{ID}` input `server`: {e}"),
+                    _ => format!("`{ID}` input `server` must be the API server's URL"),
+                },
                 "namespace" => format!(
                     "`{ID}` input `namespace` must be a Kubernetes namespace name: lowercase \
                      letters, digits and `-`, up to 63 characters"

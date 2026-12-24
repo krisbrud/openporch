@@ -112,24 +112,7 @@ impl KubeClient {
     /// A client for `access`. Refuses a server that is not `https://`, so
     /// credentials never travel in the clear.
     pub fn new(access: &ClusterAccess) -> Result<Self, DriverError> {
-        let url = reqwest::Url::parse(&access.server).map_err(|e| {
-            invalid(format!(
-                "the cluster server `{}` is not a URL: {e}",
-                access.server
-            ))
-        })?;
-        if url.scheme() != "https" {
-            return Err(invalid(format!(
-                "the cluster server `{}` must be an https:// URL",
-                access.server
-            )));
-        }
-        if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
-            return Err(invalid(format!(
-                "the cluster server `{}` must name a host and no user",
-                access.server
-            )));
-        }
+        check_server(&access.server)?;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .timeout(CALL_TIMEOUT)
@@ -353,4 +336,24 @@ fn without_url(e: &reqwest::Error) -> String {
         source = s.source();
     }
     msg
+}
+
+/// Refuses a cluster server that is not an `https://` URL naming a host and
+/// no user.
+pub(crate) fn check_server(server: &str) -> Result<(), DriverError> {
+    let url = reqwest::Url::parse(server)
+        .map_err(|e| invalid(format!("the cluster server `{}` is not a URL: {e}", server)))?;
+    if url.scheme() != "https" {
+        return Err(invalid(format!(
+            "the cluster server `{}` must be an https:// URL",
+            server
+        )));
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(format!(
+            "the cluster server `{}` must name a host and no user",
+            server
+        )));
+    }
+    Ok(())
 }

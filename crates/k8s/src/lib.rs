@@ -258,8 +258,10 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
         let mut passed = None;
         for stand_in in stand_ins(n) {
             let mut tried = spec.clone();
+            // Placeholders resolve only in values: one in a key stays as
+            // written, so the error is the spec's.
             if !replace_strings(&mut tried, &placeholder, &stand_in) {
-                return Ok(());
+                return Err(e);
             }
             match render_check(&tried) {
                 Ok(()) => return Ok(()),

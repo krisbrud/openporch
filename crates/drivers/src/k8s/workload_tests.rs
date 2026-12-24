@@ -285,10 +285,10 @@ fn definitions_are_checked_when_written() {
             .unwrap_err()
             .contains("token")
     );
-    let e = check_definition(&object(json!({"server": "x"})), &token).unwrap_err();
+    let e = check_definition(&object(json!({"server": "https://k"})), &token).unwrap_err();
     assert!(e.contains("`namespace`"), "{e}");
     let e = check_definition(
-        &object(json!({"server": "x", "namespace": "a", "image": "b"})),
+        &object(json!({"server": "https://k", "namespace": "a", "image": "b"})),
         &token,
     )
     .unwrap_err();
@@ -296,21 +296,26 @@ fn definitions_are_checked_when_written() {
     // Values that are not placeholders are checked as provisioning would.
     for (values, expected) in [
         (json!({"server": null, "namespace": "a"}), "`server`"),
-        (json!({"server": "x", "namespace": 5}), "`namespace`"),
+        (json!({"server": "x", "namespace": "a"}), "not a URL"),
+        (json!({"server": "http://k", "namespace": "a"}), "https://"),
         (
-            json!({"server": "x", "namespace": "Not_A_Name"}),
+            json!({"server": "https://k", "namespace": 5}),
             "`namespace`",
         ),
         (
-            json!({"server": "x", "namespace": "a", "adopt_namespace": "yes"}),
+            json!({"server": "https://k", "namespace": "Not_A_Name"}),
+            "`namespace`",
+        ),
+        (
+            json!({"server": "https://k", "namespace": "a", "adopt_namespace": "yes"}),
             "true or false",
         ),
         (
-            json!({"server": "x", "namespace": "a", "ca_data": 1}),
+            json!({"server": "https://k", "namespace": "a", "ca_data": 1}),
             "`ca_data`",
         ),
         (
-            json!({"server": "x", "namespace": "a", "timeout": "soon"}),
+            json!({"server": "https://k", "namespace": "a", "timeout": "soon"}),
             "`timeout`",
         ),
     ] {
