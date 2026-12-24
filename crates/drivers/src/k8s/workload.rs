@@ -287,6 +287,21 @@ fn workload_id(req: &DriverRequest) -> Result<String, DriverError> {
 }
 
 /// `deploy.status` and `deploy.timeout`: whether to wait, and for how long.
+/// Checks, before anything runs, that the Kubernetes driver can run a
+/// workload whose placeholders are not resolved yet: what
+/// [`openporch_k8s::preflight_unresolved`] checks, and `deploy.status` and
+/// `deploy.timeout` unless they are placeholders.
+pub fn check_workload(spec: &Value) -> Result<(), String> {
+    openporch_k8s::preflight_unresolved(spec).map_err(|e| e.0)?;
+    let mut deploy = spec.get("deploy").cloned().unwrap_or(Value::Null);
+    if let Some(d) = deploy.as_object_mut() {
+        d.retain(|_, v| !v.as_str().is_some_and(|s| s.contains("${")));
+    }
+    readiness(&json!({"deploy": deploy}), &Shape::Deployment)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn readiness(spec: &Value, shape: &Shape) -> Result<(bool, Duration), DriverError> {
     let deploy = spec.get("deploy");
     let status = deploy

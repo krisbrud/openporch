@@ -367,11 +367,11 @@ pub(super) async fn preflight(
                 .as_ref()
                 .and_then(|p| p.get("spec"))
                 .unwrap_or(&Value::Null);
-            openporch_k8s::preflight_unresolved(spec).map_err(|e| {
+            openporch_drivers::k8s::check_workload(spec).map_err(|e| {
                 ApiError::invalid(format!(
-                    "workload `{}` cannot run on Kubernetes (`{KUBERNETES_DRIVER}`): {}; nothing \
-                     changed",
-                    node.descriptor, e.0
+                    "workload `{}` cannot run on Kubernetes (`{KUBERNETES_DRIVER}`): {e}; \
+                     nothing changed",
+                    node.descriptor
                 ))
             })?;
         }

@@ -2137,7 +2137,6 @@ dependencies = [
  "openporch-core",
  "openporch-drivers",
  "openporch-engine",
- "openporch-k8s",
  "openporch-store",
  "rand 0.8.8",
  "reqwest",

@@ -966,3 +966,25 @@ async fn real_lost_namespace_answer() {
         gone.body
     );
 }
+
+#[test]
+fn deploy_settings_are_checked_before_anything_runs() {
+    let with = |deploy: Value| {
+        let mut spec = web();
+        spec["deploy"] = deploy;
+        spec
+    };
+    check_workload(&with(json!({"status": "available", "timeout": "2m"}))).unwrap();
+    check_workload(&with(json!({"timeout": "${values.timeout}"}))).unwrap();
+    let e = check_workload(&with(json!({"timeout": "soon"}))).unwrap_err();
+    assert!(e.contains("`deploy.timeout`"), "{e}");
+    let e = check_workload(&with(json!({"status": "maybe"}))).unwrap_err();
+    assert!(e.contains("`deploy.status`"), "{e}");
+    let mut function = web();
+    function["function"] = json!({"runtime": "nodejs22.x"});
+    assert!(
+        check_workload(&function)
+            .unwrap_err()
+            .contains("container workloads only")
+    );
+}
