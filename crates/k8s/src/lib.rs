@@ -257,6 +257,12 @@ fn shape(spec: &Spec) -> Result<Shape, RenderError> {
                      to a container; use variables instead"
                 ));
             }
+            if let Err(why) = cron_schedule(&s.cron) {
+                return err(format!(
+                    "schedule `{name}` has cron `{}`, which Kubernetes does not accept: {why}",
+                    s.cron
+                ));
+            }
             Ok(Shape::CronJob {
                 cron: s.cron.clone(),
                 timezone: s.timezone.clone(),
@@ -774,6 +780,11 @@ fn probe(cname: &str, key: &str, p: &Probe) -> Result<Value, RenderError> {
             }),
             None,
         ) => {
+            if *port == 0 {
+                return err(format!(
+                    "container `{cname}` {key} port must be from 1 to 65535"
+                ));
+            }
             let mut get = json!({"path": path, "port": port});
             if let Some(s) = scheme {
                 if !matches!(s.as_str(), "HTTP" | "HTTPS") {
@@ -967,6 +978,79 @@ fn misplaced_pod_ref(value: &Value, at: &mut Vec<String>) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Checks a cron expression the way Kubernetes' CronJob controller parses
+/// it: five fields (minute, hour, day of month, month, day of week) of `*`,
+/// `?`, values, ranges, steps and lists, with month and weekday names, or a
+/// macro such as `@daily`. Time zones go in `timezone`, not the expression.
+fn cron_schedule(cron: &str) -> Result<(), String> {
+    let cron = cron.trim();
+    if cron.starts_with('@') {
+        return match cron {
+            "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight"
+            | "@hourly" => Ok(()),
+            other => Err(format!("`{other}` is not a supported macro")),
+        };
+    }
+    if cron.starts_with("TZ=") || cron.starts_with("CRON_TZ=") {
+        return Err("set the time zone with `timezone`, not in the expression".into());
+    }
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    let fields: Vec<&str> = cron.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(format!("it has {} fields, not 5", fields.len()));
+    }
+    let specs: [(&str, u32, u32, &[&str]); 5] = [
+        ("minute", 0, 59, &[]),
+        ("hour", 0, 23, &[]),
+        ("day of month", 1, 31, &[]),
+        ("month", 1, 12, &MONTHS),
+        ("day of week", 0, 6, &DAYS),
+    ];
+    for (field, (what, min, max, names)) in fields.iter().zip(specs) {
+        let value = |v: &str| -> Result<u32, String> {
+            let n = match names.iter().position(|n| n.eq_ignore_ascii_case(v)) {
+                Some(i) => i as u32 + min,
+                None => v
+                    .parse::<u32>()
+                    .map_err(|_| format!("`{v}` is not a {what}"))?,
+            };
+            if n < min || n > max {
+                return Err(format!("{what} `{v}` is not from {min} to {max}"));
+            }
+            Ok(n)
+        };
+        for part in field.split(',') {
+            let (range, step) = match part.split_once('/') {
+                Some((r, s)) => (r, Some(s)),
+                None => (part, None),
+            };
+            if let Some(step) = step {
+                match step.parse::<u32>() {
+                    Ok(n) if n > 0 => {}
+                    _ => return Err(format!("`{step}` is not a step for the {what}")),
+                }
+            }
+            if range == "*" || range == "?" {
+                continue;
+            }
+            match range.split_once('-') {
+                Some((a, b)) => {
+                    if value(a)? > value(b)? {
+                        return Err(format!("{what} range `{range}` runs backwards"));
+                    }
+                }
+                None => {
+                    value(range)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Secret data, base64-encoded as a Secret's `data` holds it.

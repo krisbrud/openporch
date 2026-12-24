@@ -69,6 +69,40 @@ fn unsupported_triggers_fail_preflight() {
 }
 
 #[test]
+fn cron_expressions_follow_kubernetes() {
+    for ok in [
+        "0 3 * * *",
+        "*/15 * * * *",
+        "0 9-17/2 * * MON-FRI",
+        "30 0 1,15 jan,Jul ?",
+        "@daily",
+        "@hourly",
+    ] {
+        cron_schedule(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for (bad, why) in [
+        ("99 * * * *", "minute `99` is not from 0 to 59"),
+        ("0 24 * * *", "hour `24`"),
+        ("0 0 0 * *", "day of month `0`"),
+        ("0 0 * 13 *", "month `13`"),
+        ("0 0 * * 7", "day of week `7`"),
+        ("0 0 * * FUNDAY", "`FUNDAY` is not a day of week"),
+        ("*/0 * * * *", "not a step"),
+        ("0 5-2 * * *", "runs backwards"),
+        ("0 0 * *", "4 fields"),
+        ("@reboot", "not a supported macro"),
+        ("TZ=UTC 0 0 * * *", "`timezone`"),
+    ] {
+        let e = cron_schedule(bad).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+    refused_in_preflight(
+        web(json!({"triggers": {"nightly": {"schedule": {"cron": "99 * * * *"}}}})),
+        "which Kubernetes does not accept",
+    );
+}
+
+#[test]
 fn shapes() {
     assert_eq!(preflight(&web(json!({}))).unwrap(), Shape::Deployment);
     assert_eq!(
@@ -162,6 +196,10 @@ fn rendering_refuses_what_kubernetes_cannot_hold() {
         (
             json!({"containers": {"main": {"image": "nginx:${pod.metadata.name}"}}}),
             "`containers.main.image` uses a `${pod.*}` reference",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "livenessProbe": {"httpGet": {"path": "/", "port": 0}}}}}),
+            "port must be from 1 to 65535",
         ),
         (
             json!({"containers": {"main": {"image": "nginx"}}, "service": {"ports": {"http": {"port": 0}}}}),
