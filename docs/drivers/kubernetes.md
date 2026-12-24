@@ -15,6 +15,7 @@ applied to the cluster and namespace the definition's inputs name. It drives
 | `cluster` | value | no | The cluster's name, used in outputs and footprints |
 | `namespace` | value | yes | The namespace the workload goes into, such as `${resources.k8s-namespace.outputs.namespace}` |
 | `adopt_namespace` | value | no | `true` to deploy into a namespace openporch did not create (see below) |
+| `cluster_kinds` | value | no | The cluster-scoped kinds resources may return manifests of, each `<kind>` or `<apiVersion>/<kind>`, such as `rbac.authorization.k8s.io/v1/ClusterRole` |
 | `timeout` | value | no | The call timeout, as for every driver |
 | `token` | secret | one of | A bearer token, usually `${resources.k8s-cluster.outputs.token}` |
 | `client_cert`, `client_key` | secret | one of | A client certificate and key |
@@ -110,6 +111,60 @@ definition points at another API server, deploying, observing and removing
 are refused until it points back, so the old objects are never lost track
 of.
 
+## Manifests from resources
+
+Resources the workload depends on, directly or through other resources, can
+return Kubernetes manifests, such as
+the [template driver](template.md#manifests) does. The workload applies them
+with its own objects, by each manifest's `location`:
+
+| Location | What happens |
+| --- | --- |
+| `namespace` | The object is applied in the workload's namespace. One that names another namespace is refused |
+| `cluster` | The object is applied at cluster scope, only when the definition's `cluster_kinds` permits its kind. Administrators write definitions, so that list is their policy |
+| `container` | Merged into every container of the pod template |
+| `volume` | Added to the pod's volumes |
+| `pod` | Merged into the pod spec, such as `serviceAccountName` |
+
+For example, a `k8s-service-account` resource returns a ServiceAccount for
+`namespace` and `{serviceAccountName: <name>}` for `pod`: the ServiceAccount
+is applied before the workload's own objects, and the pods use it.
+
+A manifest may not be a Namespace (the namespace comes from the definition),
+a Secret, or hold a secret value the resource's driver call saw, as written or
+base64-encoded: the executor refuses those before any workload sees them,
+since manifests are recorded like plain outputs. The check is a safeguard,
+not a proof: a secret transformed some other way is not recognised, so
+return secrets as secret outputs. A manifest that collides with an object the
+workload renders, or with another manifest, is refused too. Plans list these
+objects beside the workload's own.
+
+### Shared objects
+
+Several workloads can use the same resource, and each applies its objects.
+The object is created once and labelled with the resource's GUResID
+(annotation `openporch.dev/source`); an object of the same name without it
+is someone else's and is not taken over. Each workload that uses the object
+marks it with an annotation of its own, `consumers.openporch.dev/<hash>`,
+written as field manager `openporch-consumer-<hash>`. When a workload is
+removed or stops using the resource, it takes its mark off, and deletes the
+object only when no other workload marks it, with preconditions on the
+object's UID and version: a workload marking it meanwhile keeps it. A plan
+lists such a release as a `Delete`, so it needs a permit, though the object
+stays while another workload uses it.
+
+Two cases need a person:
+
+- An object belongs to the resource that made it. When that resource's ID
+  changes, it gets a new GUResID, and its object of the same name is refused
+  as another resource's. Rename the object in the manifest, or delete the
+  old object once no workload uses it.
+- The workload's record of an object lives in its cookie, which openporch
+  keeps when a call returns. If the server stops while a call creates an
+  object, the record can be lost; the object then stays, unmarked, with the
+  resource's annotation, and the next deployment of a workload using the
+  resource takes it up again.
+
 ## Outputs
 
 | Output | Contents |
@@ -133,14 +188,18 @@ The namespace stays, also when openporch created it, and the run log says
 so. Deleting a namespace deletes everything in it, and whether it is empty
 cannot be checked atomically: an object another workload or person creates
 between the check and the deletion would be deleted with it. Delete the
-namespace yourself once nothing in it is needed. Shared namespaces with
-reference counting come with task 9.3 part 2.
+namespace yourself once nothing in it is needed. Deleting the environment
+removes every workload the same way, and the namespace stays.
+
+Objects from resources are released as described under
+[shared objects](#shared-objects): deleted once no workload uses them.
 
 ## Testing
 
 `just test-k8s` runs the ignored tests in `crates/drivers/src/k8s` against the
 current kubeconfig context; the "Kubernetes drivers against kind" CI job runs
 them on kind. They cover apply, idempotent re-apply, a field conflict, pruning
-with a permit, a CronJob, a crash-looping container, adoption, and removal of
-the workload, which keeps its namespace. With `OPENPORCH_TEST_K8S_PODS=0` they skip what
+with a permit, a CronJob, a crash-looping container, adoption, removal of
+the workload, which keeps its namespace, and a ServiceAccount and a
+ClusterRole from a resource shared by two workloads. With `OPENPORCH_TEST_K8S_PODS=0` they skip what
 needs running pods, for an API server without nodes.

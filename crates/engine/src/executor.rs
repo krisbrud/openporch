@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openporch_core::criteria::definition_weight;
-use openporch_core::ids::{AccountId, DefinitionId, Descriptor};
+use openporch_core::ids::{AccountId, DefinitionId, Descriptor, Guresid};
 use openporch_core::model::{ResourceContext, SecretRef};
-use openporch_core::placeholder::Resolved;
+use openporch_core::placeholder::{Resolved, ResourceManifest};
 use openporch_drivers::{
     Action, Capabilities, Cookie, Driver, DriverContext, DriverError, DriverInfo, DriverOutputs,
     DriverRegistry, DriverRequest, HttpDriver, HttpDriverError, Observation, Operation, Plan,
@@ -290,6 +290,7 @@ where
             permit: None,
             pin: job.pin.clone(),
             log: log.sink(),
+            manifests: job.inputs.manifests.clone(),
         };
         Ok(Call {
             driver,
@@ -919,6 +920,12 @@ where
             secret_texts(value, &mut texts);
         }
         log.secret(texts);
+        // Manifests are recorded and applied like plain outputs, so they may
+        // carry no secret value: checked only now that every secret the
+        // call saw is known.
+        result.manifests = check_manifests(outputs.manifests, &job.guresid, log).map_err(|e| {
+            ExecFailure::Permanent(format!("the driver's manifests are invalid: {e}"))
+        })?;
         let primary = if secrets.is_empty() {
             None
         } else {
@@ -1597,6 +1604,112 @@ fn secret_text(v: &Value) -> String {
 
 /// Every text a secret output holds: the value as stored, and each string
 /// inside a structured one.
+/// Where a manifest may go: an object in the environment's namespace or at
+/// cluster scope, or a fragment of the workload's pod template.
+const MANIFEST_LOCATIONS: [&str; 5] = ["namespace", "cluster", "container", "volume", "pod"];
+
+/// The manifests a driver returned, refused when one is malformed, is a
+/// `Secret`, or holds a secret value anywhere. Errors name the manifest by
+/// position and kind, never by content.
+fn check_manifests(
+    manifests: Vec<openporch_drivers::Manifest>,
+    source: &Guresid,
+    log: &RedactingLog,
+) -> Result<Vec<ResourceManifest>, String> {
+    manifests
+        .into_iter()
+        .enumerate()
+        .map(|(n, m)| {
+            let n = n + 1;
+            if !MANIFEST_LOCATIONS.contains(&m.location.as_str()) {
+                return Err(format!(
+                    "manifest {n} has location `{}`; locations are {}",
+                    log.redact(&m.location),
+                    MANIFEST_LOCATIONS.map(|l| format!("`{l}`")).join(", ")
+                ));
+            }
+            if !m.data.is_object() {
+                return Err(format!("manifest {n} is not a map"));
+            }
+            if matches!(m.location.as_str(), "namespace" | "cluster") {
+                let field = |f: &str| {
+                    m.data
+                        .get(f)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                };
+                if field("apiVersion").is_none() || field("kind").is_none() {
+                    return Err(format!("manifest {n} needs an `apiVersion` and a `kind`"));
+                }
+                if m.data["metadata"]["name"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(format!("manifest {n} needs a `metadata.name`"));
+                }
+                for field in ["labels", "annotations"] {
+                    let v = &m.data["metadata"][field];
+                    if !(v.is_null() || v.is_object()) {
+                        return Err(format!("manifest {n}: `metadata.{field}` must be a map"));
+                    }
+                }
+                if field("kind") == Some("Secret") {
+                    return Err(format!(
+                        "manifest {n} is a `Secret`; manifests are kept like plain outputs, so \
+                         return the secret as a secret output and give it to the workload in \
+                         its variables or files"
+                    ));
+                }
+            }
+            if holds_secret(&m.data, log) {
+                return Err(format!(
+                    "manifest {n} ({}) holds a secret value; manifests are kept like plain \
+                     outputs, so return the secret as a secret output instead",
+                    m.data
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| m.location.clone(), |k| log.redact(k))
+                ));
+            }
+            Ok(ResourceManifest {
+                source: source.to_string(),
+                location: m.location,
+                data: m.data,
+            })
+        })
+        .collect()
+}
+
+/// Whether any key or string in `v` holds a secret `log` knows, as written
+/// or base64-encoded, as Kubernetes data usually is. A best effort: other
+/// encodings of a secret are not recognised.
+fn holds_secret(v: &Value, log: &RedactingLog) -> bool {
+    let secret = |s: &str| log.redact(s) != s || decoded(s).is_some_and(|d| log.redact(&d) != d);
+    match v {
+        Value::String(s) => secret(s),
+        Value::Array(items) => items.iter().any(|i| holds_secret(i, log)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(k, f)| secret(k) || holds_secret(f, log)),
+        _ => false,
+    }
+}
+
+/// `s` decoded as standard or URL-safe base64, with or without padding,
+/// when it is that and decodes to text.
+fn decoded(s: &str) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let s = s.trim();
+    if s.len() < 4 {
+        return None;
+    }
+    [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|e| e.decode(s).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
 fn secret_texts(v: &Value, out: &mut Vec<String>) {
     out.push(secret_text(v));
     if matches!(v, Value::Array(_) | Value::Object(_)) {

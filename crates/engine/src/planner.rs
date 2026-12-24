@@ -21,8 +21,8 @@ use openporch_core::ids::{
 };
 use openporch_core::model::{ResourceDefinition, SecretRef};
 use openporch_core::placeholder::{
-    ContextKey, Dialect, Expr, Lookup, MapScope, Resolved, ResourceOutputs, Scope, SecretExpr,
-    SharedValue, Sink, resolve_value,
+    ContextKey, Dialect, Expr, Lookup, MapScope, Resolved, ResourceManifest, ResourceOutputs,
+    Scope, SecretExpr, SharedValue, Sink, resolve_value,
 };
 use openporch_store::secrets::Sealed;
 use openporch_store::{
@@ -299,6 +299,10 @@ pub struct JobInputs {
     /// belong to the definition.
     #[serde(default)]
     pub sources: Vec<(SecretRef, SecretSource)>,
+    /// For a workload, the manifests the resources it depends on, directly or
+    /// not, returned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<ResourceManifest>,
 }
 
 /// What a successful provisioning returns: non-secret outputs and references.
@@ -321,6 +325,9 @@ pub struct ProvisionResult {
     pub external_ids: Vec<String>,
     /// The version of the code the driver ran, which a replay runs again.
     pub pin: Option<Value>,
+    /// The Kubernetes manifests the resource returned for the workloads
+    /// that depend on it, checked to carry no secret values.
+    pub manifests: Vec<ResourceManifest>,
 }
 
 /// Why provisioning failed. Messages are already redacted.
@@ -1153,6 +1160,7 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                     secret_refs,
                     resource: Resolved::Value(Value::Null),
                     sources: recording.into_sources(),
+                    manifests: Vec::new(),
                 },
                 input_fingerprint: String::new(),
                 cookie: None,
@@ -1404,6 +1412,11 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                         .iter()
                         .filter_map(|d| done.get(d).map(|x| (d.clone(), x.outputs.clone())))
                         .collect(),
+                    manifests: if node.descriptor.ty.as_str() == "workload" {
+                        workload_manifests(&deployment.graph, node, &done)
+                    } else {
+                        Vec::new()
+                    },
                     deadline,
                     log: log.resource(&node.descriptor),
                 };
@@ -1961,6 +1974,8 @@ struct NodeRun<S, E> {
     deployment: Arc<Deployment>,
     scope: MapScope,
     dependencies: BTreeMap<Descriptor, ResourceOutputs>,
+    /// For a workload, the manifests the resources it depends on returned.
+    manifests: Vec<ResourceManifest>,
     deadline: Instant,
     log: JobLog,
 }
@@ -1987,7 +2002,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                     node.definition
                 ))
             })?;
-        let fingerprint = fingerprint(node, *version, def, &self.dependencies);
+        let fingerprint = fingerprint(node, *version, def, &self.dependencies, &self.manifests);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -2098,6 +2113,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                         secrets: provisioned.secret_outputs.clone(),
                         guresid: Some(started.guresid.clone()),
                         account: account.clone(),
+                        manifests: provisioned.manifests.clone(),
                     };
                     let recorded = self
                         .checkpoint(
@@ -2259,6 +2275,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                 secret_refs,
                 resource,
                 sources: recording.into_sources(),
+                manifests: self.manifests.clone(),
             },
             input_fingerprint: fingerprint.to_owned(),
             cookie: None,
@@ -2457,6 +2474,47 @@ fn add_dependency_outputs(params: &mut Value, scope: &MapScope) {
     params.insert("dependencies".into(), dependencies.into());
 }
 
+/// The manifests the resources `node` depends on returned, directly or
+/// through other resources, each naming the resource it came from. Resources
+/// it does not depend on give it none, and neither does another workload or
+/// anything reached only through one: what another workload uses, such as its
+/// ServiceAccount, is not this workload's.
+fn workload_manifests(
+    graph: &openporch_core::graph::ResourceGraph,
+    node: &Node,
+    done: &BTreeMap<Descriptor, Done>,
+) -> Vec<ResourceManifest> {
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<&Descriptor> = node.depends_on.iter().collect();
+    while let Some(d) = pending.pop() {
+        if d.ty.as_str() == "workload" || !seen.insert(d.clone()) {
+            continue;
+        }
+        if let Some(n) = graph.nodes.get(d) {
+            pending.extend(n.depends_on.iter());
+        }
+    }
+    seen.iter()
+        .filter_map(|d| done.get(d))
+        .flat_map(|finished| {
+            let source = finished
+                .outputs
+                .guresid
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            finished
+                .outputs
+                .manifests
+                .iter()
+                .map(move |m| ResourceManifest {
+                    source: source.clone(),
+                    ..m.clone()
+                })
+        })
+        .collect()
+}
+
 /// Gives each trigger of a workload spec that names one of its resources
 /// that resource's outputs under `outputs`.
 fn add_trigger_outputs(spec: &mut Value, scope: &MapScope) {
@@ -2533,14 +2591,19 @@ fn fingerprint(
     version: i64,
     def: &ResourceDefinition,
     dependencies: &BTreeMap<Descriptor, ResourceOutputs>,
+    manifests: &[ResourceManifest],
 ) -> String {
-    let doc = json!({
+    let mut doc = json!({
         "descriptor": node.descriptor,
         "definition": def,
         "definition_version": version,
         "params": node.params,
         "dependencies": dependencies,
     });
+    // Only when there are any, so other resources' digests stay the same.
+    if !manifests.is_empty() {
+        doc["manifests"] = json!(manifests);
+    }
     let digest = Sha256::digest(to_canonical_string(&doc).as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }

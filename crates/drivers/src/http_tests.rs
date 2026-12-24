@@ -129,6 +129,7 @@ fn request(cookie: Option<Cookie>) -> DriverRequest {
         permit: None,
         pin: None,
         log: LogSink::default(),
+        manifests: Vec::new(),
     }
 }
 

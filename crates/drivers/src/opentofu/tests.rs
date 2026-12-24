@@ -39,6 +39,7 @@ fn request(values: Value, secrets: Value) -> DriverRequest {
         permit: None,
         pin: None,
         log: LogSink::default(),
+        manifests: Vec::new(),
     }
 }
 

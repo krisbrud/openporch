@@ -652,6 +652,7 @@ impl Recorded {
                 secret_refs: Resolved::Value(Value::Null),
                 resource: Resolved::Value(Value::Null),
                 sources: Vec::new(),
+                manifests: Vec::new(),
             }
         } else {
             serde_json::from_value(r.inputs.clone())

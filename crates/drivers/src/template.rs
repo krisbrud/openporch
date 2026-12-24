@@ -35,8 +35,8 @@ const FUEL: u64 = 1_000_000;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Manifest locations: the environment namespace, cluster scope, or merged into
-/// the workload's pod template.
-const LOCATIONS: [&str; 4] = ["namespace", "cluster", "container", "volume"];
+/// the workload's pod template (every container, its volumes, or its pod spec).
+const LOCATIONS: [&str; 5] = ["namespace", "cluster", "container", "volume", "pod"];
 
 /// The longest string `random_alphanumeric` returns.
 const MAX_RANDOM_LENGTH: usize = 1024;

@@ -235,11 +235,11 @@ none is open.
 | Function workload on Kubernetes | covered | `crates/server/src/tests/plans.rs::a_workload_the_kubernetes_driver_cannot_run_fails_before_anything_runs`, `crates/k8s/src/tests.rs::function_workloads_fail_preflight` |
 | Scheduled container | covered | `crates/k8s/tests/golden.rs::golden_files_are_current` (`nightly.yaml`), `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (the CronJob is applied with schedule `0 3 * * *`, unsuspended, ready once applied, and removed with its workload; kind in CI) |
 | Render a web workload | covered | `crates/k8s/tests/golden.rs::golden_files_are_current` renders `crates/k8s/tests/golden/web.input.yaml` to `crates/k8s/tests/golden/web.yaml`: a Deployment whose env holds the plain value and a `secretKeyRef`, the Secret, and Service `web` from 80 to 8080 |
-| Service account injection | deferred | Group 9 |
+| Service account injection | covered | `crates/drivers/src/k8s/workload_tests.rs::real_shared_service_account` (a resource's ServiceAccount is applied and the Deployment's pod template uses it through a `pod` manifest; kind in CI), `crates/drivers/src/k8s/workload_tests.rs::manifests_from_resources_are_planned_and_merged_into_the_pod`, `crates/engine/src/executor/tests.rs::a_workload_receives_its_dependencies_manifests` |
 | Crash-looping container | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (a container that exits fails after `deploy.timeout` with the pod's `CrashLoopBackOff` or exit code; kind in CI, with pods), `crates/drivers/src/k8s/workload_tests.rs::pod_status_tells_why_a_container_does_not_run` |
 | Remove a workload | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (removal deletes the Deployment, Service and Secret by recorded UID; the Service is pruned with a permit when ports go away; kind in CI), `crates/drivers/src/k8s/workload_tests.rs::pruning_needs_a_permit_for_the_plan` |
 | Read status | deferred | Group 9 |
-| Shared service account | deferred | Group 9 |
+| Shared service account | covered | `crates/drivers/src/k8s/workload_tests.rs::real_shared_service_account` (two workloads use one ServiceAccount; removing one keeps it for the other, and it is deleted once the other stops using it; kind in CI) |
 | Field conflict | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (another field manager owning `spec.replicas` makes the apply fail with `409` without forcing, and its value stays; kind in CI) |
 
 ## oidc-provider
@@ -434,4 +434,4 @@ none is open.
 
 ## Totals
 
-274 scenarios: 258 covered, 10 manual, 6 deferred, 0 gaps.
+274 scenarios: 260 covered, 10 manual, 4 deferred, 0 gaps.

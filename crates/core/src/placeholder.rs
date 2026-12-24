@@ -834,6 +834,34 @@ pub struct ResourceOutputs {
     /// The cloud account the resource's definition used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountId>,
+    /// The Kubernetes manifests the resource returned, which the workloads
+    /// depending on it apply. Never placeholders' business.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<ResourceManifest>,
+}
+
+/// A Kubernetes manifest a resource returned for the workloads that depend
+/// on it. The executor refuses manifests that carry secret values, so they
+/// are kept and recorded like other non-secret outputs.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceManifest {
+    /// The GUResID of the resource that returned it.
+    pub source: String,
+    /// `namespace` or `cluster` for an object, or `container`, `volume` or
+    /// `pod` for a fragment merged into the workload's pod template.
+    pub location: String,
+    /// The object or fragment.
+    pub data: Value,
+}
+
+impl fmt::Debug for ResourceManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceManifest")
+            .field("source", &self.source)
+            .field("location", &self.location)
+            .field("kind", &self.data.get("kind").and_then(Value::as_str))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ResourceOutputs {

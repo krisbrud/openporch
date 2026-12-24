@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use openporch_core::ids::Guresid;
+pub use openporch_core::placeholder::ResourceManifest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -203,6 +204,9 @@ pub struct DriverRequest {
     pub pin: Option<Value>,
     /// Where the driver writes its run log, already redacted.
     pub log: LogSink,
+    /// The manifests the workload's dependencies returned, for a workload
+    /// driver that applies them; empty for other resources.
+    pub manifests: Vec<ResourceManifest>,
 }
 
 /// Receives a driver's log lines. Lines are redacted before they are sent.
