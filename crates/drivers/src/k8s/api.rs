@@ -57,9 +57,11 @@ fn builtin(api_version: &str, kind: &str) -> Option<(&'static str, bool)> {
 }
 
 /// Resolves kinds, asking the cluster's discovery for kinds it does not know.
+/// What one cluster serves says nothing about another, so discoveries are
+/// kept per API server.
 #[derive(Debug, Default)]
 pub(crate) struct Kinds {
-    found: Mutex<HashMap<(String, String), Kind>>,
+    found: Mutex<HashMap<(String, String, String), Kind>>,
 }
 
 impl Kinds {
@@ -77,7 +79,11 @@ impl Kinds {
                 namespaced,
             });
         }
-        let key = (api_version.to_owned(), kind.to_owned());
+        let key = (
+            client.server().to_owned(),
+            api_version.to_owned(),
+            kind.to_owned(),
+        );
         if let Some(k) = self.found.lock().await.get(&key) {
             return Ok(k.clone());
         }

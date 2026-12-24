@@ -1100,3 +1100,25 @@ fn a_failure_names_the_pod_that_is_not_ready() {
     assert_eq!(pod["metadata"]["name"], "web-2");
     assert!(status.contains("CrashLoopBackOff"), "{status}");
 }
+
+#[tokio::test]
+async fn a_misplaced_secret_is_refused_without_its_value() {
+    let driver = KubernetesWorkload::new();
+    let spec = json!({"containers": {"main": {"image": "nginx"}},
+        "triggers": {"nightly": {"schedule": {"cron": "hunter2-not-a-cron"}}}});
+    let mut req = offline(spec.clone());
+    req.resource_secrets = SecretMap::new(object(json!({"spec": spec})));
+    req.resource_secret_paths = vec![
+        ["spec", "triggers", "nightly", "schedule", "cron"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    for e in [
+        driver.plan(&req).await.unwrap_err(),
+        driver.put(&req).await.unwrap_err(),
+    ] {
+        let m = e.to_string();
+        assert!(!m.contains("hunter2"), "{m}");
+        assert!(m.contains("resolves from a secret"), "{m}");
+    }
+}

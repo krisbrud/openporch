@@ -447,7 +447,6 @@ impl KubernetesWorkload {
         hash_key: &[u8],
     ) -> Result<(Rendered, Shape, Value), DriverError> {
         let (spec, secret_paths) = spec(req)?;
-        let shape = openporch_k8s::preflight(&spec).map_err(|e| invalid(e.0))?;
         let id = workload_id(req)?;
         let patches: Vec<PodPatch> = Vec::new();
         let rendered = openporch_k8s::render(&Input {
@@ -462,6 +461,10 @@ impl KubernetesWorkload {
             hash_key,
         })
         .map_err(|e| invalid(e.0))?;
+        // Only after rendering, which first refuses secrets anywhere but
+        // variables, file content and arguments: the checks here quote the
+        // values they refuse.
+        let shape = openporch_k8s::preflight(&spec).map_err(|e| invalid(e.0))?;
         Ok((rendered, shape, spec))
     }
 
