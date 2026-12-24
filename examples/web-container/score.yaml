@@ -1,0 +1,41 @@
+# workload.yaml as a Score file. Score has no workload class, so overlay.yaml
+# adds it:
+#
+#   porch score deploy -f score.yaml --overlay overlay.yaml --wait
+apiVersion: score.dev/v1b1
+metadata:
+  name: web-container
+containers:
+  web:
+    image: python:3.13-alpine
+    command: ["python", "/app/server.py"]
+    variables:
+      PORT: "8080"
+      GREETING: Hello from a container on Kubernetes
+      BUCKET: ${resources.files.bucket}
+      PGHOST: ${resources.db.host}
+      PGPORT: ${resources.db.port}
+      PGDATABASE: ${resources.db.name}
+      PGUSER: ${resources.db.username}
+      PGPASSWORD: ${resources.db.password}
+    files:
+      /app/server.py:
+        source: app/server.py
+        noExpand: true
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {memory: 128Mi}
+service:
+  ports:
+    http:
+      port: 80
+      targetPort: 8080
+resources:
+  db:
+    type: postgres
+  files:
+    type: s3

@@ -1,7 +1,9 @@
 # Serverless platform on AWS
 
 This OpenTofu configuration sets up an openporch organization to run workloads
-on AWS Lambda with DynamoDB, SQS and S3, without Kubernetes. Everything it
+on AWS Lambda with DynamoDB, SQS and S3, without Kubernetes, and optionally
+containers on an existing EKS cluster ([Kubernetes on
+EKS](#kubernetes-on-eks)). Everything it
 creates is pay-per-use, apart from the artifact versions it keeps; see
 [Cost](#cost).
 
@@ -186,6 +188,49 @@ A function in the VPC reaches the internet and AWS APIs, such as its other
 dependencies, only through the VPC's NAT gateway or VPC endpoints, which the VPC
 must provide.
 
+## Kubernetes on EKS
+
+Set `eks` to an existing EKS cluster in `aws_region` to run container
+workloads of `class: kubernetes` there, with the built-in
+[`openporch/kubernetes`](../../docs/drivers/kubernetes.md) driver:
+
+```sh
+tofu apply ... -var 'eks={cluster_name="sandbox",security_group_id="sg-0abc..."}'
+```
+
+The configuration neither creates nor changes the cluster. It needs the
+cluster to accept access entries (authentication mode `API` or
+`API_AND_CONFIG_MAP`), and adds:
+
+- in AWS:
+  - `eks:DescribeCluster` on the cluster for the platform's role;
+  - an access entry that makes the role a cluster administrator
+    (`AmazonEKSClusterAdminPolicy`), since openporch creates each
+    environment's namespace;
+  - with `database` too, and `security_group_id` naming the cluster security
+    group, which EKS gives its managed nodes, a rule that lets pods reach the
+    PostgreSQL instances. The database VPC must be the cluster's.
+- in openporch:
+
+| Definition | Type | Matches | Driver |
+| --- | --- | --- | --- |
+| `eks-cluster` | `k8s-cluster` | every `k8s-cluster` | [`openporch/k8s-cluster-eks`](../../docs/drivers/k8s-cluster.md#openporchk8s-cluster-eks) with the cloud account `aws`: the endpoint, CA and a fresh token |
+| `k8s-namespace` | `k8s-namespace` | every `k8s-namespace` | `openporch/template`: `<app>-<env>` |
+| `kubernetes-workload` | `workload` | class `kubernetes` | `openporch/kubernetes` on that cluster and namespace |
+
+No credential for the cluster is stored: the token is minted with the
+platform's role before each change, deletion and status read. The cluster and
+namespace resources enter an environment's graph only through the
+`kubernetes-workload` definition, so environments of Lambda workloads never
+see them. Dependencies such as `postgres` and `s3` use the same definitions as
+for functions. Their access policies are created too, but pods get no AWS
+credentials from openporch; see
+[`examples/web-container`](../web-container#aws-permissions), the reference
+Kubernetes workload.
+
+The workload driver creates a namespace on first use and never deletes it,
+also when the environment is deleted.
+
 ## Cost
 
 Lambda, DynamoDB on-demand, SQS, EventBridge Scheduler and SSM standard
@@ -204,6 +249,8 @@ costing:
 - RDS instances, storage and snapshots, if `database` is set: an instance is
   billed for every hour it runs, and final snapshots are kept after a
   `postgres` resource is deleted;
+- with `eks`, the cluster and its nodes, which this configuration does not
+  create but which are billed by the hour;
 - the openporch server itself, and the OpenTofu state if kept in S3.
 
 **Delete every environment before destroying this configuration.** It does not

@@ -564,3 +564,41 @@ async fn waiting_stops_at_the_timeout() {
         .await;
     assert_eq!(r.code, 2, "{r:?}");
 }
+
+/// Score's `files.<target>.source`: read relative to the document and sent
+/// as `content`, so the server never reads local files.
+#[test]
+fn file_sources_are_read_relative_to_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("app")).unwrap();
+    std::fs::write(
+        dir.path().join("app/server.py"),
+        "print('${not expanded}')\n",
+    )
+    .unwrap();
+    let doc = dir.path().join("score.yaml");
+    let text = "apiVersion: score.dev/v1b1\nmetadata: {name: web}\ncontainers:\n  web:\n    \
+                image: python\n    files:\n      /app/server.py: {source: app/server.py, noExpand: true}\n      \
+                /etc/motd: {content: hi}\n";
+    let inlined = crate::deploys::inline_sources(text.into(), &doc).unwrap();
+    let v: Value = serde_json::from_str(&inlined).unwrap();
+    let files = &v["containers"]["web"]["files"];
+    assert_eq!(
+        files["/app/server.py"],
+        json!({"content": "print('${not expanded}')\n", "noExpand": true})
+    );
+    assert_eq!(files["/etc/motd"], json!({"content": "hi"}));
+
+    // Without sources the text is sent as written; a missing one names the file.
+    let plain = "apiVersion: score.dev/v1b1\n# a comment\nmetadata: {name: web}\n";
+    assert_eq!(
+        crate::deploys::inline_sources(plain.into(), &doc).unwrap(),
+        plain
+    );
+    let missing = text.replace("source: app/server.py", "source: app/gone.py");
+    let e = crate::deploys::inline_sources(missing, &doc).unwrap_err();
+    assert!(
+        e.contains("file `/app/server.py` of container `web`") && e.contains("gone.py"),
+        "{e}"
+    );
+}

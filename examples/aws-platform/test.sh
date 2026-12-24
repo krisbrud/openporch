@@ -190,6 +190,26 @@ if tofu plan -no-color -input=false "${db_vars[@]}" -var name_prefix=1a >"$work/
 fi
 grep -qF "must start with a letter" "$work/db-plan.log" || { cat "$work/db-plan.log" >&2; fail "the database variant's prefix error"; }
 
+echo "== the eks variant plans, and the server accepts its Kubernetes definitions"
+# The emulator has no EKS, so the access entry is planned, not applied.
+eks_vars=("${db_vars[@]}" -var 'eks={cluster_name="sandbox",security_group_id="sg-0123456789abcdef0"}')
+tofu plan -no-color -input=false "${eks_vars[@]}" >"$work/eks-plan.log" || { cat "$work/eks-plan.log" >&2; fail "the eks variant does not plan"; }
+for address in 'aws_iam_role_policy.eks[0]' 'aws_eks_access_entry.openporch[0]' 'aws_eks_access_policy_association.openporch[0]' \
+  'aws_vpc_security_group_ingress_rule.eks_databases[0]' 'openporch_resource_definition.eks_cluster[0]' \
+  'openporch_resource_definition.namespace[0]' 'openporch_resource_definition.kubernetes[0]'; do
+  grep -qF "# $address will be created" "$work/eks-plan.log" || { cat "$work/eks-plan.log" >&2; fail "the eks variant does not create $address"; }
+done
+# What needs no EKS: the server checks each definition's driver inputs when it
+# is written.
+applying=1
+tofu apply -no-color -input=false -auto-approve "${eks_vars[@]}" \
+  -target 'openporch_resource_definition_criteria.namespace[0]' \
+  -target 'openporch_resource_definition_criteria.kubernetes[0]' >"$work/eks-apply.log" 2>&1 ||
+  { cat "$work/eks-apply.log" >&2; fail "the server refused the eks variant's Kubernetes definitions"; }
+[ "$(api resources/defs/kubernetes-workload | jq -r .driver_type)" = openporch/kubernetes ] || fail "no kubernetes-workload definition"
+tofu destroy -no-color -input=false -auto-approve "${eks_vars[@]}" >/dev/null || fail "the eks variant did not destroy"
+applying=
+
 echo "== the aws-identity variant: no external ID, no host identity, no secret"
 vars=(
   -var "credentials=aws-identity"

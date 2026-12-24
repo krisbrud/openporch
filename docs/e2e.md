@@ -4,7 +4,8 @@
 CI also applies [`examples/aws-platform`](../examples/aws-platform) and the
 modules against Floci, an AWS emulator (see `just example-platform`). Neither
 runs a Lambda function. `just e2e-aws` does that, in a real AWS account. It
-is opt-in, and it creates resources that AWS bills.
+is opt-in, and it creates resources that AWS bills. `just e2e-eks` runs a
+container with a database on a real EKS cluster the same way.
 
 ## `just e2e-aws`
 
@@ -163,7 +164,90 @@ Resources that the state no longer covers can be found by name:
 - policies, queues and buckets start with the run's prefix `ope2e-<hex>`;
 - the ECR repository is `ope2e-<hex>-lambda-api`; it holds both images.
 
+## `just e2e-eks`
+
+[`scripts/e2e-eks.sh`](../scripts/e2e-eks.sh) runs a Kubernetes workload on
+an existing EKS cluster, `OPENPORCH_E2E_EKS_CLUSTER`, in the same kind of
+sandbox account. It starts a dev server and takes these steps:
+
+1. It reads the cluster's VPC, subnets and cluster security group. Then it
+   applies `examples/aws-platform` with a fresh name prefix, `eks` naming the
+   cluster and its security group, and `database` naming its VPC and subnets,
+   and checks that openporch can assume the platform's role.
+2. It creates the application `web<hex>` and the environment `e2e`.
+3. It deploys [`examples/web-container`](../examples/web-container) with
+   `porch workload deploy --wait`. That creates the RDS instance and the
+   bucket. Then, with a token minted for the call, it creates the namespace
+   `web<hex>-e2e` and applies the workload, which is ready only once its pod
+   has signed in to the database.
+4. It reads the runtime status from openporch and checks the Deployment:
+   found in that namespace, every replica available, every pod running and
+   ready.
+5. Through `kubectl port-forward` to the Service, it checks that the pod
+   answers with the database `ok`, the bucket's name and the greeting, and
+   that the bucket exists.
+6. It deploys the same workload from `score.yaml` and `overlay.yaml` with
+   `porch score deploy --wait`, and checks that it is still available.
+7. It reads the database password from the Kubernetes Secret, with the
+   operator's own access. Then it checks that the password is in neither the
+   Deployment, the server's log, the runtime status nor any deployment's log
+   or command output.
+8. It deletes the environment with `porch delete env`, acknowledging each
+   deletion the preview marks for a permit. It checks that the workload's
+   objects, the bucket and the instance are gone, and that the namespace
+   stays, as openporch keeps namespaces.
+9. It deletes the namespace, the application and the instance's final
+   snapshot, and destroys the platform. The cluster keeps nothing of the run.
+
+The results go to `target/e2e-eks-results.md`, or to `OPENPORCH_E2E_RESULTS`.
+
+### What it needs
+
+- Everything `just e2e-aws` needs except Docker, `zip` and `python3`, plus
+  `kubectl`. The identity also needs to describe the cluster, create and delete
+  its access entries, and create RDS instances, DB subnet groups and security
+  groups in its VPC.
+- **An EKS cluster** in `AWS_REGION` that the test may deploy to:
+  - its authentication mode must be `API` or `API_AND_CONFIG_MAP`, so that the
+    platform can add an access entry for its role;
+  - its nodes must use the cluster security group, as managed node groups do,
+    so that the database accepts them;
+  - they must reach Docker Hub for `python:3.13-alpine`;
+  - its subnets must span at least two availability zones, for RDS.
+
+  The test adds the access entry and the namespace, and removes both.
+
+```sh
+export OPENPORCH_E2E_AWS_ACCOUNT=111122223333 AWS_REGION=eu-north-1
+export OPENPORCH_E2E_EKS_CLUSTER=sandbox
+just e2e-eks
+```
+
+A run takes about 30 minutes, most of it creating and deleting the RDS
+instance.
+
+### Cost
+
+The run creates an RDS `db.t4g.micro` instance with 20 GiB, which is billed
+for the half hour it exists, and a final snapshot that the test deletes.
+Everything else is pay-per-use or free while idle, apart from the cluster
+itself, which the test does not create.
+
+### When it fails
+
+As with `just e2e-aws`, the script deletes what it can and prints whatever
+it could not after `NOT DELETED`. In that case it keeps its working directory,
+whose server data and platform state let you finish by hand, as described
+above for the application `web<hex>`. By name:
+
+- the instance, its final snapshot, the bucket and the policies start with
+  the run's prefix `ope2e-<hex>`;
+- the namespace is `web<hex>-e2e`, and the access entry is the platform role
+  `ope2e-<hex>-platform` on the cluster.
+
 ## Results
+
+### `just e2e-aws`
 
 | Date | Commit | Account, region | Result |
 | --- | --- | --- | --- |
@@ -172,3 +256,11 @@ Resources that the state no longer covers can be found by name:
 
 Add a row for each manual run, with the summary from
 `target/e2e-aws-results.md`.
+
+### `just e2e-eks`
+
+| Date | Commit | Account, region, cluster | Result |
+| --- | --- | --- | --- |
+
+No run yet. Add a row for each manual run, with the summary from
+`target/e2e-eks-results.md`.

@@ -1,0 +1,58 @@
+# A web server in a container on Kubernetes, with a PostgreSQL database and an
+# S3 bucket, on the platform's EKS cluster (class `kubernetes`). Deploy it from
+# this directory:
+#
+#   porch workload deploy -f workload.yaml --wait
+#
+# score.yaml is the same workload as a Score file, with overlay.yaml naming
+# the class:
+#
+#   porch score deploy -f score.yaml --overlay overlay.yaml --wait
+#
+# porch reads app/server.py into the file's content before sending it. See
+# README.md.
+apiVersion: openporch.dev/v1
+kind: Workload
+metadata:
+  name: web-container
+  class: kubernetes
+containers:
+  web:
+    # The stock image; the server is the file below. openporch pins the tag to
+    # its digest when it accepts the deployment.
+    image: python:3.13-alpine
+    command: ["python", "/app/server.py"]
+    variables:
+      PORT: "8080"
+      GREETING: Hello from a container on Kubernetes
+      BUCKET: ${resources.files.bucket}
+      PGHOST: ${resources.db.host}
+      PGPORT: ${resources.db.port}
+      PGDATABASE: ${resources.db.name}
+      PGUSER: ${resources.db.username}
+      # A secret: it reaches the pod through a Kubernetes Secret.
+      PGPASSWORD: ${resources.db.password}
+    files:
+      /app/server.py:
+        source: app/server.py
+        # The server's own text, not a template.
+        noExpand: true
+    # Ready once the database accepts the sign-in, so the deployment
+    # succeeds only when the pod reaches it.
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {memory: 128Mi}
+service:
+  ports:
+    http:
+      port: 80
+      targetPort: 8080
+resources:
+  db:
+    type: postgres
+  files:
+    type: s3

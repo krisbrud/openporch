@@ -1,0 +1,6 @@
+# What score.yaml cannot say: the workload runs on the platform's Kubernetes
+# cluster.
+apiVersion: openporch.dev/v1
+kind: WorkloadOverlay
+metadata:
+  class: kubernetes

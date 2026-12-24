@@ -58,6 +58,12 @@ e2e-aws:
     cargo build -p openporch-server --bin openporch -p openporch-cli --bin porch
     scripts/e2e-aws.sh target/debug/openporch target/debug/porch
 
+# The opt-in end-to-end test on an existing EKS cluster in a real AWS account,
+# which creates billed resources and deletes them again. See docs/e2e.md.
+e2e-eks:
+    cargo build -p openporch-server --bin openporch -p openporch-cli --bin porch
+    scripts/e2e-eks.sh target/debug/openporch target/debug/porch
+
 # Run the Kubernetes tests that need a cluster, such as kind, against the
 # current kubeconfig context. See docs/drivers/k8s-cluster.md.
 test-k8s:

@@ -108,3 +108,18 @@ variable "dns_zone" {
   default     = "apps.example.com"
   description = "The zone `dns` resources get names in, as `<app>-<env>.<zone>`. The echo driver only reports the name; it creates no record."
 }
+
+variable "eks" {
+  type = object({
+    cluster_name      = string
+    security_group_id = optional(string)
+    loadbalancer      = optional(string)
+  })
+  default     = null
+  description = "An existing EKS cluster in `aws_region`: set, workloads of the `kubernetes` class run there, each environment in the namespace `<app>-<env>`. `security_group_id`, usually the cluster security group, lets its pods reach `postgres` resources when `database` is set too; `loadbalancer` is passed on as the cluster's `loadbalancer` output."
+
+  validation {
+    condition     = var.eks == null || try(can(regex("^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$", var.eks.cluster_name)), false)
+    error_message = "An EKS cluster name is 1 to 100 letters, digits, `-` and `_`, starting with a letter or digit."
+  }
+}
