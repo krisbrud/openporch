@@ -89,8 +89,11 @@ as when it creates a database before the workload, and a workload may be
 removed days later, so the token is never taken from storage: before a
 resource that uses it is changed, deleted or has its runtime status read, the
 cluster resource is observed, which mints a fresh token for that one call.
-Nothing is stored. Should the observation fail, the stored token is used and
-the resource's log says so.
+Recovering an operation whose outcome is unknown observes the cluster the same
+way. Nothing is stored. Should the observation fail, or take longer than a
+minute, the stored token is used and the resource's log says so. One call
+that itself runs longer than fifteen minutes, such as a workload rollout with
+a longer `deploy.timeout`, can still see its token expire partway through.
 
 A cluster still being created is a temporary failure; a deleted or failed one
 fails the resource. `AWS_ENDPOINT_URL_EKS` or `AWS_ENDPOINT_URL` on the server

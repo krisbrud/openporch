@@ -1068,6 +1068,19 @@ async fn changes_and_deletions_use_current_short_lived_secrets() {
     let password = &db.secret_outputs["password"];
     assert_eq!(f.secrets.read(password).await.unwrap().expose(), PASSWORD);
 
+    // One that cannot be observed leaves the stored ones in use.
+    *f.driver.get_fails.lock().unwrap() = true;
+    let (deployment, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    assert!(workload_put().contains(PASSWORD));
+    assert!(
+        f.recorded(&deployment)
+            .await
+            .contains("could not be observed"),
+        "no warning"
+    );
+    *f.driver.get_fails.lock().unwrap() = false;
+
     // And before the deletion, while the dependency is still there.
     let (_, outcomes) = f.deploy_workloads(&defs, allow(), &[]).await;
     assert!(
@@ -1083,6 +1096,36 @@ async fn changes_and_deletions_use_current_short_lived_secrets() {
         .find(|r| is_workload(r))
         .expect("the workload was deleted");
     let secrets = secret_values(workload).join(", ");
+    assert!(
+        secrets.contains(FRESH) && !secrets.contains(PASSWORD),
+        "{secrets}"
+    );
+}
+
+/// Recovery observes a workload with current short-lived secrets too: the
+/// operation it recovers may have outlasted them.
+#[tokio::test]
+async fn recovery_observes_with_current_short_lived_secrets() {
+    let f = Fixture::new().await;
+    let defs = f.define(plain_pg(), "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    let db = f.active(DB).await;
+    let web = f.active(WORKLOAD).await;
+    let mut job = provision_job(&web, web.guresid.parse().unwrap());
+    job.descriptor = Descriptor::parse(WORKLOAD).unwrap();
+    job.definition_id = "workloads".parse().unwrap();
+    job.observe = vec![provision_job(&db, db.guresid.parse().unwrap())];
+    *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    *f.driver.short_lived.lock().unwrap() = true;
+    f.executor(allow())
+        .observe(job, false)
+        .await
+        .result
+        .unwrap();
+    let gets = f.driver.gets.lock().unwrap().clone();
+    let observed = gets.iter().rev().find(|r| is_workload(r)).unwrap();
+    let secrets = secret_values(observed).join(", ");
     assert!(
         secrets.contains(FRESH) && !secrets.contains(PASSWORD),
         "{secrets}"

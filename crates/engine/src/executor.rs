@@ -41,6 +41,10 @@ use crate::registry::{Lookup, OciImage, Reference, Registry, pinned_from_tag};
 /// The version of the sealed cookie format, bound into its associated data.
 const COOKIE_AAD: &str = "openporch-cookie:v1";
 
+/// How long observing a resource for its current secret outputs may take,
+/// whatever the resource's own call timeout.
+const SOURCE_OBSERVE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A driver call ready to run.
 struct Call {
     driver: Arc<dyn Driver>,
@@ -654,7 +658,8 @@ where
             .identity(&credentials)
             .await
             .map_err(cloud_failure)?;
-        if job.target.is_none() && job.existing {
+        // A job that only observes a source records nothing.
+        if job.target.is_none() && job.existing && !job.operation_id.is_empty() {
             log.warn(&format!(
                 "`{}` has no recorded AWS account; it is now recorded as {}",
                 job.descriptor, identity.account
@@ -994,7 +999,9 @@ where
         } = self
             .request_with(driver, job, &sources, check_criteria, &BTreeMap::new(), log)
             .await?;
-        let observation = with_timeout(timeout, driver.get(&req))
+        // Observing is a short read; a source that hangs must not use up the
+        // time of the call that waits for it.
+        let observation = with_timeout(timeout.min(SOURCE_OBSERVE_TIMEOUT), driver.get(&req))
             .await
             .map_err(|e| log.failure(driver_failure(e)))?;
         let Observation::Ready { outputs, .. } = observation else {
@@ -1116,13 +1123,14 @@ where
         // The operation being recovered was started with this definition, so
         // its secrets are read whether or not it still matches, as for a
         // deletion.
+        let fresh = self.fresh_secrets(job, &sources, false, log).await;
         let Call {
             driver,
             req,
             timeout,
             target,
         } = match self
-            .request_with(driver, job, &sources, false, &BTreeMap::new(), log)
+            .request_with(driver, job, &sources, false, &fresh, log)
             .await
         {
             Ok(call) => call,
