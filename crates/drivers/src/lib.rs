@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 
 mod echo;
 mod http;
+pub mod k8s;
 mod none;
 mod opentofu;
 mod registry;
@@ -45,6 +46,8 @@ pub fn check_definition_inputs(
 ) -> Result<(), String> {
     match driver_type {
         "openporch/opentofu" => opentofu::check_definition(values, secrets),
+        "openporch/k8s-cluster-static" => k8s::check_static_definition(values, secrets),
+        "openporch/k8s-cluster-eks" => k8s::check_eks_definition(values, secrets),
         _ => Ok(()),
     }
 }

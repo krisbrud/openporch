@@ -272,13 +272,15 @@ fn ty(
     }
 }
 
-/// The built-in drivers of milestone 1. The Kubernetes drivers join this list when
-/// they are implemented.
+/// The built-in drivers. The Kubernetes workload driver joins this list when
+/// it is implemented.
 pub const BUILTIN_DRIVERS: &[&str] = &[
     "openporch/echo",
     "openporch/none",
     "openporch/template",
     "openporch/opentofu",
+    "openporch/k8s-cluster-static",
+    "openporch/k8s-cluster-eks",
 ];
 
 /// The driver namespace reserved for built-in drivers.
@@ -366,10 +368,15 @@ pub fn builtin_types() -> Vec<ResourceType> {
                 &[
                     ("name", "string", true),
                     ("server", "string", false),
+                    ("ca_data", "string", false),
                     ("loadbalancer", "string", false),
                     ("region", "string", false),
                 ],
-                &[("credentials", false)],
+                &[
+                    ("token", false),
+                    ("client_cert", false),
+                    ("client_key", false),
+                ],
                 false,
             ),
         ),

@@ -103,6 +103,22 @@ jobs:
             --value "$OPENPORCH_TEST_SECRET_VALUE"
           cargo test -p openporch-engine real_secret_read -- --ignored
 
+  kubernetes:
+    name: Kubernetes drivers against kind
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Create a kind cluster
+        run: |
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64
+          chmod +x kind
+          ./kind create cluster --name openporch --wait 120s
+      - name: Cluster tests
+        run: scripts/test-k8s.sh
+
   opentofu:
     name: OpenTofu driver
     runs-on: ubuntu-latest

@@ -580,12 +580,22 @@ pub async fn get_definition(
 
 /// Checks a built-in driver's inputs, so mistakes fail with `400` when the
 /// definition is written rather than at deployment.
+/// The driver sees `secret_refs` and `secrets` as one map, so they are checked
+/// together: a token in either satisfies a driver that needs one.
 fn check_driver_inputs(driver_type: &str, inputs: &DriverInputs) -> ApiResult<()> {
-    for secrets in [&inputs.secret_refs, &inputs.secrets] {
-        openporch_drivers::check_definition_inputs(driver_type, &inputs.values, secrets)
-            .map_err(|m| ApiError::invalid(format!("`driver_inputs`: {m}")))?;
+    let mut secrets = inputs.secret_refs.clone();
+    for (k, v) in &inputs.secrets {
+        match (secrets.get_mut(k), v) {
+            (Some(Value::Object(both)), Value::Object(more)) => {
+                both.extend(more.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            _ => {
+                secrets.insert(k.clone(), v.clone());
+            }
+        }
     }
-    Ok(())
+    openporch_drivers::check_definition_inputs(driver_type, &inputs.values, &secrets)
+        .map_err(|m| ApiError::invalid(format!("`driver_inputs`: {m}")))
 }
 
 /// Creates a definition. Inline secrets and `{value}` references are written to the

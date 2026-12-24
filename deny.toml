@@ -18,6 +18,11 @@ targets = [
 version = 2
 yanked = "deny"
 ignore = [
+    # curve25519-dalek 4.1.3 (under ed25519-dalek) is affected only when built
+    # with a nightly compiler and run on a CPU with AVX-512 IFMA; openporch
+    # builds with the stable toolchain in rust-toolchain.toml. No 4.x release
+    # has the fix; revisit with ed25519-dalek 3.
+    { id = "RUSTSEC-2026-0620", reason = "only affects nightly AVX-512 builds" },
     # unsafe-libyaml, under serde_yaml_ng, is unmaintained. No vulnerability
     # is reported; revisit when moving to a maintained YAML parser.
     { id = "RUSTSEC-2024-0449", reason = "unmaintained, no known vulnerability" },
