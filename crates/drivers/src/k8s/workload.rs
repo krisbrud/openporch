@@ -250,6 +250,7 @@ pub(crate) fn check_definition(
             "namespace" => value.as_str().is_some_and(dns_label),
             "cluster" | "ca_data" => value.is_null() || value.is_string(),
             "adopt_namespace" => value.is_null() || value.is_boolean(),
+            "timeout" => crate::run::call_timeout(values, None).is_ok(),
             _ => true,
         };
         if !ok {
@@ -260,6 +261,10 @@ pub(crate) fn check_definition(
                      letters, digits and `-`, up to 63 characters"
                 ),
                 "adopt_namespace" => "`adopt_namespace` must be true or false".to_owned(),
+                "timeout" => match crate::run::call_timeout(values, None) {
+                    Err(e) => e.to_string(),
+                    Ok(_) => String::new(),
+                },
                 _ => format!("`{ID}` input `{key}` must be a string"),
             });
         }
@@ -939,12 +944,12 @@ impl KubernetesWorkload {
     async fn remove(&self, req: &DriverRequest) -> Result<DeleteOutcome, DriverError> {
         let inputs = Inputs::parse(req)?;
         let client = KubeClient::new(&inputs.access)?;
-        let Some(inventory) = read_cookie(req)? else {
+        let Some(mut inventory) = read_cookie(req)? else {
             // Without an inventory there is no record that openporch applied
             // anything, and labels anyone can set are no evidence that it
             // did. So nothing is deleted; objects that carry the workload's
             // labels are named for a person to remove.
-            let found = self.find(&client, req, &inputs).await?;
+            let found = self.find(&client, req, &inputs.namespace, None).await?;
             if !found.objects.is_empty() {
                 let names: Vec<String> = found
                     .objects
@@ -961,6 +966,28 @@ impl KubernetesWorkload {
             }
             return Ok(DeleteOutcome::Deleted);
         };
+        // An apply that was stopped before it recorded an object it made
+        // left its ID on it; such objects go too.
+        if !inventory.applying.is_empty() {
+            let made = self
+                .find(
+                    &client,
+                    req,
+                    &inventory.namespace,
+                    Some(&inventory.applying),
+                )
+                .await
+                .map_err(|e| e.with_cookie(write_cookie(&inventory).ok()))?;
+            for o in made.objects {
+                if !inventory
+                    .objects
+                    .iter()
+                    .any(|r| r.kind == o.kind && r.name == o.name)
+                {
+                    inventory.objects.push(o);
+                }
+            }
+        }
         self.remove_inventory(&client, req, &inventory).await?;
         // A namespace whose create answer was lost is not in the inventory.
         if let Some(pending) = self.pending_namespace(&client, &inventory).await?
@@ -1028,7 +1055,8 @@ impl KubernetesWorkload {
         &self,
         client: &KubeClient,
         req: &DriverRequest,
-        inputs: &Inputs,
+        namespace: &str,
+        apply_id: Option<&str>,
     ) -> Result<Inventory, DriverError> {
         let id = workload_id(req)?;
         let selector = format!(
@@ -1047,7 +1075,7 @@ impl KubernetesWorkload {
             let res = client
                 .get(&format!(
                     "{}?labelSelector={}",
-                    k.collection(&inputs.namespace),
+                    k.collection(namespace),
                     encode(&selector)
                 ))
                 .await?;
@@ -1057,6 +1085,11 @@ impl KubernetesWorkload {
                 _ => return Err(answer(client, &format!("listing {kind}s"), &res)),
             }
             for item in res.body["items"].as_array().into_iter().flatten() {
+                if let Some(id) = apply_id
+                    && item["metadata"]["annotations"][APPLY_ID] != id
+                {
+                    continue;
+                }
                 objects.push(Owned {
                     api_version: api_version.into(),
                     kind: kind.into(),
@@ -1066,7 +1099,7 @@ impl KubernetesWorkload {
             }
         }
         Ok(Inventory {
-            namespace: inputs.namespace.clone(),
+            namespace: namespace.to_owned(),
             objects,
             ..Default::default()
         })

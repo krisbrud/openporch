@@ -504,4 +504,16 @@ fn render_checks_run_before_placeholders_resolve() {
     bad["containers"]["main"]["image"] = ".".into();
     let e = preflight_unresolved(&bad).unwrap_err();
     assert!(e.0.contains("has no image"), "{e}");
+    // A placeholder file mode stands in as a mode.
+    let mut bad = web(json!({}));
+    bad["containers"]["main"]["files"] = json!({"/x": {"content": "a", "mode": "${values.mode}"}});
+    preflight_unresolved(&bad).unwrap();
+    bad["containers"]["second"] = json!({"image": "."});
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
+    // Without placeholders, render checks run too.
+    let e = preflight_unresolved(&web(json!({
+        "service": {"ports": {"http": {"port": 0}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("port"), "{e}");
 }

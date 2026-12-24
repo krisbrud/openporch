@@ -309,6 +309,10 @@ fn definitions_are_checked_when_written() {
             json!({"server": "x", "namespace": "a", "ca_data": 1}),
             "`ca_data`",
         ),
+        (
+            json!({"server": "x", "namespace": "a", "timeout": "soon"}),
+            "`timeout`",
+        ),
     ] {
         let e = check_definition(&object(values.clone()), &token).unwrap_err();
         assert!(e.contains(expected), "{values}: {e}");
@@ -316,7 +320,7 @@ fn definitions_are_checked_when_written() {
     check_definition(
         &object(
             json!({"server": "https://k", "namespace": "shop-${context.env.id}",
-            "adopt_namespace": true}),
+            "adopt_namespace": true, "timeout": "${values.timeout}"}),
         ),
         &token,
     )
@@ -962,4 +966,56 @@ fn only_an_object_with_the_apply_id_counts_as_applied_by_us() {
     let mut unmanaged = found(Some("abc"));
     unmanaged["metadata"]["managedFields"] = json!([]);
     assert!(!applied_by_us(&unmanaged, &rendered, "abc"));
+}
+
+#[tokio::test]
+#[ignore = "needs a Kubernetes cluster; run with `just test-k8s`"]
+async fn real_stopped_apply_is_removed() {
+    let ns = unique("porch-stopped");
+    let c = cluster(&ns);
+    let driver = KubernetesWorkload::new();
+    let mut req = request("web", web(), c.values.clone(), c.secrets.clone());
+    deploy(&driver, &mut req).await.unwrap();
+    let base = format!("/api/v1/namespaces/{ns}");
+    let labels = c
+        .client
+        .get(&format!("{base}/services/web"))
+        .await
+        .unwrap()
+        .body["metadata"]["labels"]
+        .clone();
+    // An apply stopped at its deadline made an object it never recorded;
+    // another object carries the labels but not that apply's ID.
+    for (name, id) in [("made", "stopped-apply"), ("forged", "other")] {
+        let made = c
+            .client
+            .create(
+                &format!("{base}/configmaps"),
+                &json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name,
+                    "labels": labels, "annotations": {APPLY_ID: id}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(made.status, 201, "{}", made.body);
+    }
+    let mut inv: Inventory = serde_json::from_str(&req.cookie.as_ref().unwrap().data).unwrap();
+    inv.applying = "stopped-apply".into();
+    req.cookie = Some(write_cookie(&inv).unwrap());
+    assert!(matches!(
+        driver.delete(&req).await.unwrap(),
+        DeleteOutcome::Deleted
+    ));
+    assert_eq!(status(&c, &format!("{base}/services/web")).await, 404);
+    let made = c
+        .client
+        .get(&format!("{base}/configmaps/made"))
+        .await
+        .unwrap();
+    assert!(
+        made.status == 404 || made.body["metadata"]["deletionTimestamp"].is_string(),
+        "{}",
+        made.body
+    );
+    assert_eq!(status(&c, &format!("{base}/configmaps/forged")).await, 200);
+    c.client.delete(&base, None).await.unwrap();
 }

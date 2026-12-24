@@ -116,7 +116,9 @@ openporch owns it, and the kind, name and UID of each applied object.
 
 Removing the workload deletes the objects in its inventory, each only if it
 still has the recorded UID, with its dependents (ReplicaSets, pods, Jobs)
-deleted in the background. Without an inventory, openporch has no record of
+deleted in the background. Objects an apply stopped at its deadline made
+before it could record them carry that apply's ID, which the cookie keeps,
+and are deleted too. Without an inventory, openporch has no record of
 applying anything, so it deletes nothing and logs the objects that carry the
 workload's labels for a person to remove.
 

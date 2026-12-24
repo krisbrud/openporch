@@ -223,7 +223,8 @@ pub fn preflight(spec: &Value) -> Result<Shape, RenderError> {
 /// depends on a placeholder's value is left to [`preflight`] once resolved.
 pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     if !unresolved(spec) {
-        return preflight(spec).map(|_| ());
+        preflight(spec)?;
+        return render_check(spec);
     }
     // What fails to parse only because of a placeholder is set aside, and
     // the rest is still checked.
@@ -240,22 +241,6 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     }
     target(&spec)?;
     shape(&spec, false)?;
-    // What only rendering checks (ports, probes, names, files), with
-    // stand-ins for what the run supplies.
-    let render_check = |spec: &Value| {
-        render(&Input {
-            app: "app",
-            env: "env",
-            workload: "workload",
-            namespace: "preflight",
-            deployment: None,
-            spec,
-            secret_paths: &[],
-            patches: &[],
-            hash_key: b"preflight",
-        })
-        .map(|_| ())
-    };
     // Rendering stops at its first error. One quoting a placeholder waits
     // for its value: a stand-in value that passes that check takes its
     // place, so the checks after it still run. When no stand-in passes, the
@@ -293,19 +278,40 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     Ok(())
 }
 
+/// What only rendering checks (ports, probes, names, files), with stand-ins
+/// for what the run supplies.
+fn render_check(spec: &Value) -> Result<(), RenderError> {
+    render(&Input {
+        app: "app",
+        env: "env",
+        workload: "workload",
+        namespace: "preflight",
+        deployment: None,
+        spec,
+        secret_paths: &[],
+        patches: &[],
+        hash_key: b"preflight",
+    })
+    .map(|_| ())
+}
+
 /// How many placeholders [`preflight_unresolved`] stands in for.
 const MAX_STAND_INS: usize = 32;
 
 /// Values to try for the `n`th placeholder that a render check stopped at:
-/// a name, a path, a quantity, a schedule and a time zone. Names and paths
+/// a name, a path, a quantity, a schedule, a time zone, a file mode, a
+/// number and a boolean. Names and paths
 /// differ by `n`, so two placeholders never stand in as the same name.
-fn stand_ins(n: usize) -> [String; 5] {
+fn stand_ins(n: usize) -> [String; 8] {
     [
         format!("standin{n}"),
         format!("/standin{n}"),
         "1m".to_owned(),
         "* * * * *".to_owned(),
         "Etc/UTC".to_owned(),
+        "0644".to_owned(),
+        format!("{}", 1000 + n),
+        "true".to_owned(),
     ]
 }
 
