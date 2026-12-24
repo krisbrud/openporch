@@ -91,6 +91,8 @@ fn cron_expressions_follow_kubernetes() {
         ("0 5-2 * * *", "runs backwards"),
         ("0 0 * *", "4 fields"),
         ("@reboot", "not a supported macro"),
+        ("? * * * *", "not the minute"),
+        ("0 0 * ? *", "not the month"),
         ("TZ=UTC 0 0 * * *", "`timezone`"),
     ] {
         let e = cron_schedule(bad).unwrap_err();

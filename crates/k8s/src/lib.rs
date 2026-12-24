@@ -1089,6 +1089,9 @@ fn cron_schedule(cron: &str) -> Result<(), String> {
                     _ => return Err(format!("`{step}` is not a step for the {what}")),
                 }
             }
+            if range == "?" && !what.starts_with("day of") {
+                return Err(format!("`?` may stand only for a day, not the {what}"));
+            }
             if range == "*" || range == "?" {
                 continue;
             }
