@@ -1574,3 +1574,60 @@ async fn opentofu_definition_inputs_are_checked_when_written() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{b}");
 }
+
+/// Cluster definitions are checked when written, with their credentials in
+/// either `secret_refs` or `secrets`.
+#[tokio::test]
+async fn cluster_definitions_are_checked_when_written() {
+    let s = server().await;
+    let defs = "/orgs/acme/resources/defs";
+    let values = json!({"name": "kind", "server": "https://127.0.0.1:6443"});
+    s.created(
+        defs,
+        json!({
+            "id": "kind-refs", "type": "k8s-cluster", "driver_type": "openporch/k8s-cluster-static",
+            "driver_inputs": {"values": values, "secret_refs": {"token": {"value": "t0ken"}}},
+            "criteria": [{"env_type": "development"}],
+        }),
+    )
+    .await;
+    s.created(
+        defs,
+        json!({
+            "id": "kind-secrets", "type": "k8s-cluster", "driver_type": "openporch/k8s-cluster-static",
+            "driver_inputs": {"values": values, "secrets": {"token": "${resources.config.outputs.token}"}},
+            "criteria": [{"env_type": "staging"}],
+        }),
+    )
+    .await;
+    for (inputs, named) in [
+        (json!({"values": values}), "token"),
+        (
+            json!({"values": {"server": "http://c.example"}, "secret_refs": {"token": {"value": "t"}}}),
+            "https://",
+        ),
+        (
+            json!({"values": values, "secret_refs": {"token": {"value": "t"}}, "secrets": {"client_key": "${resources.config.outputs.key}"}}),
+            "not both",
+        ),
+    ] {
+        let (status, b) = s
+            .post(
+                defs,
+                &s.admin,
+                json!({"id": "bad", "type": "k8s-cluster", "driver_type": "openporch/k8s-cluster-static", "driver_inputs": inputs, "criteria": [{}]}),
+            )
+            .await;
+        assert_error(status, &b, StatusCode::BAD_REQUEST, "API-003");
+        assert!(b["message"].as_str().unwrap().contains(named), "{b}");
+    }
+    let (status, b) = s
+        .post(
+            defs,
+            &s.admin,
+            json!({"id": "bad", "type": "k8s-cluster", "driver_type": "openporch/k8s-cluster-eks", "driver_inputs": {"values": {"region": "eu-north-1"}}, "criteria": [{}]}),
+        )
+        .await;
+    assert_error(status, &b, StatusCode::BAD_REQUEST, "API-003");
+    assert!(b["message"].as_str().unwrap().contains("`name`"), "{b}");
+}
