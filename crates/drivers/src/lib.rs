@@ -519,6 +519,17 @@ pub trait Driver: Send + Sync + fmt::Debug {
         Box::pin(async { Ok(()) })
     }
 
+    /// Reads, without changing anything, how the resource runs now, such as
+    /// a workload's replicas and pods. Drivers with nothing running to
+    /// report do not support it.
+    fn status<'a>(&'a self, _req: &'a DriverRequest) -> DriverFuture<'a, Value> {
+        Box::pin(async {
+            Err(DriverError::Unsupported(
+                "this driver reports no runtime status".into(),
+            ))
+        })
+    }
+
     /// Stops the operation `req` identifies after a timeout, and observes the
     /// result. Drivers that declare the `cancel` capability implement it; an
     /// in-process call is cancelled by dropping its future.

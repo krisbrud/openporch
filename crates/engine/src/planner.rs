@@ -42,6 +42,8 @@ use crate::registry::{OciImage, pinned_from_tag};
 mod deprovision;
 mod log;
 mod recover;
+mod runtime;
+pub use runtime::WorkloadRuntime;
 #[cfg(test)]
 mod tests;
 
@@ -268,6 +270,18 @@ pub enum SecretSource {
     },
 }
 
+/// What reading a resource's runtime status needs: the resource as last
+/// provisioned, and the resources whose secret outputs its inputs use, such
+/// as a cluster's short-lived token. Those are observed first, so the read
+/// uses their current secrets rather than ones that may have expired.
+#[derive(Debug, Clone)]
+pub struct RuntimeJob {
+    /// The resource.
+    pub job: ProvisionJob,
+    /// The resources whose secret outputs it uses, as last provisioned.
+    pub sources: Vec<ProvisionJob>,
+}
+
 /// Everything the executor needs to delete one resource: the job it was
 /// provisioned with, plus what its last successful operation retained, since
 /// the definition may have changed since.
@@ -355,6 +369,15 @@ pub enum ExecFailure {
 }
 
 impl ExecFailure {
+    /// The error, already redacted.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Permanent(e)
+            | Self::Retryable { error: e, .. }
+            | Self::Uncertain { error: e, .. } => e,
+        }
+    }
+
     /// An uncertain outcome that leaves the resource's cookie as it is.
     pub fn uncertain(error: impl Into<String>) -> Self {
         Self::Uncertain {
@@ -491,6 +514,18 @@ pub trait Executor: Send + Sync + 'static {
     fn check_pin(&self, job: ProvisionJob) -> impl Future<Output = Result<(), ExecFailure>> + Send {
         let _ = job;
         async { Ok(()) }
+    }
+
+    /// Reads how `job.job`'s resource runs now, such as a workload's replicas
+    /// and pods, without changing anything. An executor that cannot read it
+    /// says so.
+    fn runtime(&self, job: RuntimeJob) -> impl Future<Output = Result<Value, ExecFailure>> + Send {
+        let _ = job;
+        async {
+            Err(ExecFailure::Permanent(
+                "this executor cannot read runtime status".into(),
+            ))
+        }
     }
 
     /// Checks, without changing anything, that the version of the driver's

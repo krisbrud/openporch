@@ -1423,3 +1423,114 @@ async fn real_shared_service_account() {
         .await
         .unwrap();
 }
+
+#[test]
+fn runtime_status_reports_replicas_and_pod_phases() {
+    let d = json!({"metadata": {"name": "web"}, "spec": {"replicas": 3},
+        "status": {"replicas": 3, "updatedReplicas": 3, "readyReplicas": 2,
+            "availableReplicas": 2}});
+    let ready = |name: &str| {
+        json!({"metadata": {"name": name}, "status": {"phase": "Running",
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "containerStatuses": [{"name": "main", "restartCount": 0}]}})
+    };
+    let pods = json!({"items": [ready("web-a"), ready("web-b"),
+        {"metadata": {"name": "web-c"}, "status": {"phase": "Running",
+            "conditions": [{"type": "Ready", "status": "False"}],
+            "containerStatuses": [{"name": "main", "restartCount": 4,
+                "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}}]});
+    let s = status::deployment_status("shop-dev", &d, &pods);
+    assert_eq!(s["replicas"], 3);
+    assert_eq!(s["available"], 2);
+    assert_eq!(s["ready"], 2);
+    let phases: Vec<(&str, bool)> = s["pods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["phase"].as_str().unwrap(), p["ready"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(
+        phases,
+        [("Running", true), ("Running", true), ("Running", false)]
+    );
+    assert_eq!(s["pods"][2]["restarts"], 4);
+    assert!(
+        s["pods"][2]["message"]
+            .as_str()
+            .unwrap()
+            .contains("CrashLoopBackOff")
+    );
+}
+
+#[test]
+fn runtime_status_reports_a_cron_jobs_recent_runs() {
+    let c = json!({"metadata": {"name": "nightly", "uid": "cj"},
+        "spec": {"schedule": "0 3 * * *"},
+        "status": {"lastScheduleTime": "2026-12-24T03:00:00Z",
+            "lastSuccessfulTime": "2026-12-23T03:01:00Z"}});
+    let job = |name: &str, owner: &str, start: &str, condition: Option<&str>| {
+        let mut j = json!({"metadata": {"name": name, "ownerReferences": [{"uid": owner}]},
+            "status": {"startTime": start}});
+        if let Some(t) = condition {
+            j["status"]["conditions"] = json!([{"type": t, "status": "True"}]);
+        }
+        j
+    };
+    let jobs = json!({"items": [
+        job("nightly-1", "cj", "2026-12-23T03:00:00Z", Some("Complete")),
+        job("other-1", "x", "2026-12-24T05:00:00Z", None),
+        job("nightly-2", "cj", "2026-12-24T03:00:00Z", Some("Failed")),
+    ]});
+    let s = status::cron_job_status("shop-dev", &c, &jobs);
+    assert_eq!(s["schedule"], "0 3 * * *");
+    assert_eq!(s["last_schedule"], "2026-12-24T03:00:00Z");
+    let runs: Vec<(&str, &str)> = s["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| (j["name"].as_str().unwrap(), j["outcome"].as_str().unwrap()))
+        .collect();
+    assert_eq!(runs, [("nightly-2", "failed"), ("nightly-1", "succeeded")]);
+}
+
+#[tokio::test]
+#[ignore = "needs a Kubernetes cluster; run with `just test-k8s`"]
+async fn real_runtime_status() {
+    let ns = unique("porch-status");
+    let c = cluster(&ns);
+    let driver = KubernetesWorkload::new();
+    let mut spec = web();
+    if c.pods {
+        spec["deploy"] = json!({"status": "available", "timeout": "120s"});
+    }
+    let mut req = request("web", spec, c.values.clone(), c.secrets.clone());
+    let err = driver.status(&req).await.unwrap_err().to_string();
+    assert!(err.contains("has not been applied"), "{err}");
+    deploy(&driver, &mut req).await.unwrap();
+    let s = driver.status(&req).await.unwrap();
+    assert_eq!(s["kind"], "Deployment");
+    assert_eq!(s["found"], true);
+    assert_eq!(s["replicas"], 1);
+    if c.pods {
+        assert_eq!(s["available"], 1, "{s}");
+        assert_eq!(s["pods"][0]["phase"], "Running", "{s}");
+    } else {
+        // An API server without nodes runs no pods.
+        assert_eq!(s["available"], 0, "{s}");
+        assert_eq!(s["pods"], json!([]));
+    }
+    c.client
+        .delete(
+            &format!("/apis/apps/v1/namespaces/{ns}/deployments/web"),
+            None,
+        )
+        .await
+        .unwrap();
+    let s = driver.status(&req).await.unwrap();
+    assert_eq!(s["found"], false, "{s}");
+    remove_keeping(&driver, &mut req, &c, &ns).await;
+    c.client
+        .delete(&format!("/api/v1/namespaces/{ns}"), None)
+        .await
+        .unwrap();
+}

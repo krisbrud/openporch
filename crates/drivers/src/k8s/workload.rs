@@ -26,6 +26,8 @@ use crate::{
 
 #[path = "workload_shared.rs"]
 mod shared;
+#[path = "workload_status.rs"]
+mod status;
 
 const ID: &str = openporch_core::catalog::KUBERNETES_DRIVER;
 
@@ -1790,6 +1792,12 @@ impl Driver for KubernetesWorkload {
                 error: error.with_cookie(self.in_flight_take(req)),
             })
         })
+    }
+
+    /// The Deployment's replicas and pods, or the CronJob's schedule and
+    /// recent Jobs, read live from the cluster.
+    fn status<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Value> {
+        Box::pin(self.read_status(req))
     }
 
     fn get<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Observation> {

@@ -382,6 +382,12 @@ pub fn api(state: AppState) -> Api {
         )
         .route(
             get(),
+            "/orgs/{org}/apps/{app}/envs/{env}/runtime",
+            App(AppPerm::Read),
+            resources::runtime,
+        )
+        .route(
+            get(),
             "/orgs/{org}/apps/{app}/envs/{env}/tombstones",
             App(AppPerm::Read),
             resources::tombstones,
