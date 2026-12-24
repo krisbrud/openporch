@@ -70,7 +70,10 @@ service accounts cannot be requested.
    resource (task 9.3 part 2), a second workload in the same namespace adopts
    it.
 2. **Server-side apply.** Each object is applied with field manager
-   `openporch` and without forcing conflicts. When another controller owns a
+   `openporch` and without forcing conflicts, and only to an object that is
+   the workload's: one the inventory records with the same UID, or none. An
+   existing object of the same name that openporch did not create for the
+   workload is refused rather than taken over. When another controller owns a
    field openporch sets, the apply fails with the API server's `409` message
    and changes nothing of the other controller's; resolve it by changing the
    other controller or the workload.

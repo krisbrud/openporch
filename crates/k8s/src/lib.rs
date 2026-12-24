@@ -239,7 +239,25 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
         strip_placeholders(fragment);
     }
     target(&spec)?;
-    shape(&spec, false).map(|_| ())
+    shape(&spec, false)?;
+    // What only rendering checks (ports, probes, names, files), with
+    // stand-ins for what the run supplies. An error quoting a placeholder
+    // waits for its value.
+    let rendered = render(&Input {
+        app: "app",
+        env: "env",
+        workload: "workload",
+        namespace: "preflight",
+        deployment: None,
+        spec: &pruned,
+        secret_paths: &[],
+        patches: &[],
+        hash_key: b"preflight",
+    });
+    match rendered {
+        Err(e) if !e.0.contains("${") => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn unresolved(v: &Value) -> bool {

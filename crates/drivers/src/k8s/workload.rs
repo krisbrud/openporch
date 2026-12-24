@@ -590,6 +590,43 @@ impl KubernetesWorkload {
             let kind_name = object["kind"].as_str().unwrap_or_default();
             let name = object["metadata"]["name"].as_str().unwrap_or_default();
             let path = kind.object(&inputs.namespace, name);
+            // Apply only to what is ours: an object the inventory records
+            // with the same UID, or one an apply of ours made though its
+            // answer was lost. Anything else of the same name is someone
+            // else's, and applying would take it over.
+            let live = client.get(&path).await.map_err(|e| keep(e, &inventory))?;
+            match live.status {
+                404 => {}
+                200 => {
+                    let recorded = inventory
+                        .objects
+                        .iter()
+                        .find(|o| o.kind == kind_name && o.name == name);
+                    let ours = match recorded {
+                        Some(o) if !o.uid.is_empty() => {
+                            live.body["metadata"]["uid"] == o.uid.as_str()
+                        }
+                        _ => applied_by_us(&live.body, object),
+                    };
+                    if !ours {
+                        return Err(keep(
+                            invalid(format!(
+                                "{kind_name} `{name}` in namespace `{}` exists but openporch did \
+                                 not create it for this workload; delete or rename it, or give \
+                                 the workload another ID",
+                                inputs.namespace
+                            )),
+                            &inventory,
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(keep(
+                        answer(&client, &format!("reading {kind_name} `{name}`"), &live),
+                        &inventory,
+                    ));
+                }
+            }
             let res = match client.apply(&path, object).await {
                 Ok(res) => res,
                 Err(e) => {

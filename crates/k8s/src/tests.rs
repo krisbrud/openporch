@@ -480,3 +480,16 @@ fn checks_go_on_past_a_value_a_placeholder_stands_for() {
     .unwrap_err();
     assert!(e.0.contains("may not set"), "{e}");
 }
+
+#[test]
+fn render_checks_run_before_placeholders_resolve() {
+    let e = preflight_unresolved(&web(json!({
+        "variables": {"A": "${values.a}"},
+        "service": {"ports": {"http": {"port": 0}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("port"), "{e}");
+    // A check that fails on a placeholder's text waits for its value.
+    preflight_unresolved(&web(json!({"target": {"kubernetes": {"pod": {
+        "nodeSelector": {"zone": "${values.zone}"}}}}})))
+    .unwrap();
+}

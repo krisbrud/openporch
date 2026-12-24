@@ -757,6 +757,9 @@ async fn real_adopted_namespace() {
         DeleteOutcome::Deleted
     ));
     assert_eq!(status(&c, &svc).await, 200);
+    // Nor does a deployment take it over.
+    let e = deploy(&driver, &mut req).await.unwrap_err();
+    assert!(e.to_string().contains("openporch did not create it"), "{e}");
     c.client.delete(&svc, None).await.unwrap();
     deploy(&driver, &mut req).await.unwrap();
 
