@@ -385,13 +385,8 @@ impl KubernetesWorkload {
                 {
                     return Ok((uid, p.namespace_owned));
                 }
-                let labels = &res.body["metadata"]["labels"];
-                let ours = labels[MANAGED_BY] == "openporch"
-                    && labels[APP_LABEL] == req.context.app.as_str()
-                    && labels[ENV_LABEL] == req.context.env.as_str();
-                if ours {
-                    return Ok((uid, true));
-                }
+                // Only a recorded UID shows openporch created it; labels
+                // anyone can set do not.
                 if inputs.adopt_namespace {
                     req.log.line(&format!(
                         "adopting namespace `{}` (UID {uid}); openporch will never delete it",
@@ -400,8 +395,8 @@ impl KubernetesWorkload {
                     return Ok((uid, false));
                 }
                 Err(invalid(format!(
-                    "namespace `{}` already exists and openporch did not create it for this \
-                     environment; set `adopt_namespace: true` in the workload definition to \
+                    "namespace `{}` already exists and this workload has no record of creating \
+                     it; set `adopt_namespace: true` in the workload definition to \
                      deploy into it (an adopted namespace is never deleted), or choose another \
                      namespace",
                     inputs.namespace
@@ -731,10 +726,27 @@ impl KubernetesWorkload {
     async fn remove(&self, req: &DriverRequest) -> Result<DeleteOutcome, DriverError> {
         let inputs = Inputs::parse(req)?;
         let client = KubeClient::new(&inputs.access)?;
-        let inventory = match read_cookie(req)? {
-            Some(i) => i,
-            // Without an inventory, find the workload's objects by their labels.
-            None => self.find(&client, req, &inputs).await?,
+        let Some(inventory) = read_cookie(req)? else {
+            // Without an inventory there is no record that openporch applied
+            // anything, and labels anyone can set are no evidence that it
+            // did. So nothing is deleted; objects that carry the workload's
+            // labels are named for a person to remove.
+            let found = self.find(&client, req, &inputs).await?;
+            if !found.objects.is_empty() {
+                let names: Vec<String> = found
+                    .objects
+                    .iter()
+                    .map(|o| format!("{} `{}`", o.kind, o.name))
+                    .collect();
+                req.log.line(&format!(
+                    "openporch has no record of applying this workload, so it deleted nothing; \
+                     namespace `{}` holds objects with its labels ({}): delete them yourself \
+                     if they are this workload's",
+                    found.namespace,
+                    names.join(", ")
+                ));
+            }
+            return Ok(DeleteOutcome::Deleted);
         };
         self.remove_inventory(&client, req, &inventory).await?;
         Ok(DeleteOutcome::Deleted)
@@ -761,8 +773,8 @@ impl KubernetesWorkload {
         Ok(())
     }
 
-    /// The workload's objects, found by labels, as an inventory that owns no
-    /// namespace.
+    /// The objects carrying the workload's labels, as an inventory that owns
+    /// no namespace. Only reported: labels are no evidence of ownership.
     async fn find(
         &self,
         client: &KubeClient,

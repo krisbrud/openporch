@@ -61,10 +61,13 @@ service accounts cannot be requested.
 ## Applying
 
 1. **Namespace.** A missing namespace is created with the openporch labels and
-   its UID is recorded. An existing namespace openporch created for the same
-   app and environment is used as is. Any other existing namespace is refused
-   unless the definition sets `adopt_namespace: true`; an adopted namespace is
-   recorded as not owned and is never deleted.
+   its UID is recorded in the workload's cookie. An existing namespace is used
+   as is only when the cookie records its UID; labels are not proof, since
+   anyone can set them. Any other existing namespace is refused unless the
+   definition sets `adopt_namespace: true`; an adopted namespace is recorded
+   as not owned and is never deleted. Until namespaces become a shared
+   resource (task 9.3 part 2), a second workload in the same namespace adopts
+   it.
 2. **Server-side apply.** Each object is applied with field manager
    `openporch` and without forcing conflicts. When another controller owns a
    field openporch sets, the apply fails with the API server's `409` message
@@ -103,9 +106,11 @@ openporch owns it, and the kind, name and UID of each applied object.
 
 Removing the workload deletes the objects in its inventory, each only if it
 still has the recorded UID, with its dependents (ReplicaSets, pods, Jobs)
-deleted in the background. Without an inventory, the objects are found by
-their labels. The namespace is deleted afterwards only when openporch owns it,
-its UID matches, and nothing else is in it. Every namespaced kind the cluster
+deleted in the background. Without an inventory, openporch has no record of
+applying anything, so it deletes nothing and logs the objects that carry the
+workload's labels for a person to remove. The namespace is deleted
+afterwards only when openporch owns it, its UID matches, and nothing else is
+in it. Every namespaced kind the cluster
 serves that can be listed and deleted is checked, custom resources included,
 at each API group's preferred version. Objects the workload did not create,
 such as another workload's, keep it, and the run log names them. What

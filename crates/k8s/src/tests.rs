@@ -427,3 +427,31 @@ fn schedule_time_zones_are_iana_names() {
         assert!(e.0.contains("not an IANA time zone"), "{bad}: {e}");
     }
 }
+
+#[test]
+fn unresolved_placeholders_are_checked_once_resolved() {
+    let nightly = |cron: &str, tz: &str| {
+        web(json!({"triggers": {"nightly": {"schedule": {"cron": cron, "timezone": tz}}}}))
+    };
+    // Values that come from placeholders cannot be judged yet.
+    preflight_unresolved(&nightly("${values.cron}", "${values.tz}")).unwrap();
+    preflight_unresolved(&web(json!({"target": {"kubernetes": {
+        "pod": {"nodeSelector": {"zone": "${values.zone}"}}}}})))
+    .unwrap();
+    preflight_unresolved(&web(
+        json!({"service": {"ports": {"http": {"port": "${values.port}"}}}}),
+    ))
+    .unwrap();
+    assert!(preflight(&nightly("${values.cron}", "UTC")).is_err());
+    // What holds whatever they resolve to is still refused early.
+    let e = preflight_unresolved(&nightly("0 3 * *", "${values.tz}")).unwrap_err();
+    assert!(e.0.contains("Kubernetes does not accept"), "{e}");
+    let mut two = nightly("${values.cron}", "UTC");
+    two["triggers"]["weekly"] = json!({"schedule": {"cron": "0 3 * * 0"}});
+    let e = preflight_unresolved(&two).unwrap_err();
+    assert!(e.0.contains("2 schedules"), "{e}");
+    let mut function = web(json!({"variables": {"A": "${values.a}"}}));
+    function["function"] = json!({"runtime": "nodejs22.x"});
+    let e = preflight_unresolved(&function).unwrap_err();
+    assert!(e.0.contains("container workloads only"), "{e}");
+}

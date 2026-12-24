@@ -215,12 +215,38 @@ struct ServiceTarget {
 pub fn preflight(spec: &Value) -> Result<Shape, RenderError> {
     let spec = parse(spec)?;
     target(&spec)?;
-    shape(&spec)
+    shape(&spec, true)
 }
+
+/// The checks of [`preflight`] that hold whatever the workload's
+/// placeholders (`${...}`) resolve to, for a workload not resolved yet. What
+/// depends on a placeholder's value is left to [`preflight`] once resolved.
+pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
+    let unresolved = |v: &Value| v.to_string().contains("${");
+    if !unresolved(spec) {
+        return preflight(spec).map(|_| ());
+    }
+    let spec = match parse(spec) {
+        Ok(spec) => spec,
+        // A placeholder may stand where a number or a list goes.
+        Err(e) if e.0.starts_with(NOT_VALID) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !spec
+        .target
+        .as_ref()
+        .is_some_and(|t| unresolved(&Value::Object(t.clone())))
+    {
+        target(&spec)?;
+    }
+    shape(&spec, false).map(|_| ())
+}
+
+const NOT_VALID: &str = "the workload document is not valid";
 
 fn parse(spec: &Value) -> Result<Spec, RenderError> {
     let spec: Spec = serde_json::from_value(spec.clone())
-        .map_err(|e| RenderError(format!("the workload document is not valid: {e}")))?;
+        .map_err(|e| RenderError(format!("{NOT_VALID}: {e}")))?;
     if spec.function.as_ref().is_some_and(|f| !f.is_null()) {
         return err(
             "the Kubernetes driver supports container workloads only; this workload is a \
@@ -233,7 +259,9 @@ fn parse(spec: &Value) -> Result<Spec, RenderError> {
     }
 }
 
-fn shape(spec: &Spec) -> Result<Shape, RenderError> {
+/// `resolved` is false while placeholders may still stand in strings, whose
+/// values are then not checked.
+fn shape(spec: &Spec, resolved: bool) -> Result<Shape, RenderError> {
     let mut schedules: Vec<(&String, &ScheduleTrigger)> = Vec::new();
     let mut http = false;
     for (name, t) in &spec.triggers {
@@ -259,13 +287,17 @@ fn shape(spec: &Spec) -> Result<Shape, RenderError> {
                      to a container; use variables instead"
                 ));
             }
-            if let Err(why) = cron_schedule(&s.cron) {
+            let known = |v: &str| resolved || !v.contains("${");
+            if known(&s.cron)
+                && let Err(why) = cron_schedule(&s.cron)
+            {
                 return err(format!(
                     "schedule `{name}` has cron `{}`, which Kubernetes does not accept: {why}",
                     s.cron
                 ));
             }
             if let Some(tz) = &s.timezone
+                && known(tz)
                 && !time_zone(tz)
             {
                 return err(format!(
@@ -387,7 +419,7 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
     }
     let spec = parse(input.spec)?;
     let target = target(&spec)?;
-    let shape = shape(&spec)?;
+    let shape = shape(&spec, true)?;
     // The CronJob controller names each Job `<cronjob>-<11 characters>`.
     if matches!(shape, Shape::CronJob { .. }) && input.workload.len() > 52 {
         return err(format!(

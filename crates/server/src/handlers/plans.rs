@@ -359,14 +359,15 @@ pub(super) async fn preflight(
             )));
         }
         // A workload the Kubernetes driver cannot run fails before anything
-        // runs, not when its turn comes.
+        // runs, not when its turn comes. Placeholders are not resolved yet,
+        // so what depends on their values is checked when the driver runs.
         if node.driver_type == KUBERNETES_DRIVER && ty == "workload" {
             let spec = node
                 .params
                 .as_ref()
                 .and_then(|p| p.get("spec"))
                 .unwrap_or(&Value::Null);
-            openporch_k8s::preflight(spec).map_err(|e| {
+            openporch_k8s::preflight_unresolved(spec).map_err(|e| {
                 ApiError::invalid(format!(
                     "workload `{}` cannot run on Kubernetes (`{KUBERNETES_DRIVER}`): {}; nothing \
                      changed",

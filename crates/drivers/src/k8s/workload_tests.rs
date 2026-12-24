@@ -534,7 +534,10 @@ async fn real_kubernetes_workload() {
     deploy(&driver, &mut req).await.unwrap();
     assert_eq!(status(&c, &format!("{base}/services/web")).await, 404);
 
-    // A scheduled container is a CronJob, ready once applied.
+    // Another workload has no record of creating the namespace, so it
+    // shares it only by adopting it.
+    let mut adopting = c.values.clone();
+    adopting["adopt_namespace"] = true.into();
     let mut cron = request(
         "nightly",
         json!({"containers": {"main": {"image": "busybox", "command": ["true"]}},
@@ -542,6 +545,10 @@ async fn real_kubernetes_workload() {
         c.values.clone(),
         c.secrets.clone(),
     );
+    let e = deploy(&driver, &mut cron).await.unwrap_err();
+    assert!(e.to_string().contains("adopt_namespace: true"), "{e}");
+    cron.values = object(adopting.clone());
+    // A scheduled container is a CronJob, ready once applied.
     deploy(&driver, &mut cron).await.unwrap();
     let job = c
         .client
@@ -558,7 +565,7 @@ async fn real_kubernetes_workload() {
             "crash",
             json!({"containers": {"main": {"image": "busybox", "command": ["sh", "-c", "exit 3"]}},
                 "deploy": {"status": "available", "timeout": "45s"}}),
-            c.values.clone(),
+            adopting.clone(),
             c.secrets.clone(),
         );
         let e = deploy(&driver, &mut crash).await.unwrap_err();
@@ -574,21 +581,20 @@ async fn real_kubernetes_workload() {
         ));
     }
 
-    // Removing the workload deletes its objects; the namespace stays while
-    // the CronJob is in it.
+    // Removing a workload that adopted the namespace deletes its objects
+    // and keeps the namespace.
     assert!(matches!(
-        driver.delete(&req).await.unwrap(),
+        driver.delete(&cron).await.unwrap(),
         DeleteOutcome::Deleted
     ));
     assert_eq!(
         status(
             &c,
-            &format!("/apis/apps/v1/namespaces/{ns}/deployments/web")
+            &format!("/apis/batch/v1/namespaces/{ns}/cronjobs/nightly")
         )
         .await,
         404
     );
-    assert_eq!(status(&c, &format!("{base}/secrets/web")).await, 404);
     let kept = c.client.get(&base).await.unwrap().body;
     assert!(kept["metadata"]["deletionTimestamp"].is_null(), "{kept}");
 
@@ -623,18 +629,21 @@ async fn real_kubernetes_workload() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(made, 201);
+    // Removing the workload that created the namespace deletes its objects;
+    // the namespace stays while the foreign object is in it.
     assert!(matches!(
-        driver.delete(&cron).await.unwrap(),
+        driver.delete(&req).await.unwrap(),
         DeleteOutcome::Deleted
     ));
     assert_eq!(
         status(
             &c,
-            &format!("/apis/batch/v1/namespaces/{ns}/cronjobs/nightly")
+            &format!("/apis/apps/v1/namespaces/{ns}/deployments/web")
         )
         .await,
         404
     );
+    assert_eq!(status(&c, &format!("{base}/secrets/web")).await, 404);
     let kept = c.client.get(&base).await.unwrap().body;
     assert!(kept["metadata"]["deletionTimestamp"].is_null(), "{kept}");
 
@@ -644,10 +653,10 @@ async fn real_kubernetes_workload() {
         .delete(&format!("{widgets}/someone-elses"), None)
         .await
         .unwrap();
-    let mut again = request("web", web(), c.values.clone(), c.secrets.clone());
-    deploy(&driver, &mut again).await.unwrap();
+    // Its cookie still records the namespace's UID, so it is still owned.
+    deploy(&driver, &mut req).await.unwrap();
     assert!(matches!(
-        driver.delete(&again).await.unwrap(),
+        driver.delete(&req).await.unwrap(),
         DeleteOutcome::Deleted
     ));
     let gone = c.client.get(&base).await.unwrap();
@@ -708,7 +717,8 @@ async fn real_adopted_namespace() {
         .body;
     assert!(kept["metadata"]["deletionTimestamp"].is_null(), "{kept}");
 
-    // Without a cookie, removal finds the objects by their labels.
+    // Without a cookie, labels are no evidence of ownership: removal
+    // deletes nothing and names what it found.
     let mut req = request("web", web(), c.values.clone(), c.secrets.clone());
     let mut values = c.values.clone();
     values["adopt_namespace"] = true.into();
@@ -725,7 +735,7 @@ async fn real_adopted_namespace() {
             &format!("/apis/apps/v1/namespaces/{ns}/deployments/web")
         )
         .await,
-        404
+        200
     );
     c.client
         .delete(&format!("/api/v1/namespaces/{ns}"), None)
