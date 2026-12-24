@@ -222,6 +222,11 @@ pub struct ProvisionJob {
     /// registers every secret value it resolves with [`JobLog::secret`], so
     /// that no line or error carries one.
     pub log: JobLog,
+    /// The resources whose secret outputs the inputs use, as last
+    /// provisioned. Those whose driver returns short-lived secrets, such as
+    /// a cluster's token, are observed first, so that the job uses current
+    /// secrets rather than ones that may have expired since they were stored.
+    pub observe: Vec<ProvisionJob>,
 }
 
 /// The deployment a job belongs to: the scope its secret references are
@@ -268,18 +273,6 @@ pub enum SecretSource {
         /// The resource.
         guresid: Guresid,
     },
-}
-
-/// What reading a resource's runtime status needs: the resource as last
-/// provisioned, and the resources whose secret outputs its inputs use, such
-/// as a cluster's short-lived token. Those are observed first, so the read
-/// uses their current secrets rather than ones that may have expired.
-#[derive(Debug, Clone)]
-pub struct RuntimeJob {
-    /// The resource.
-    pub job: ProvisionJob,
-    /// The resources whose secret outputs it uses, as last provisioned.
-    pub sources: Vec<ProvisionJob>,
 }
 
 /// Everything the executor needs to delete one resource: the job it was
@@ -516,10 +509,13 @@ pub trait Executor: Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Reads how `job.job`'s resource runs now, such as a workload's replicas
-    /// and pods, without changing anything. An executor that cannot read it
-    /// says so.
-    fn runtime(&self, job: RuntimeJob) -> impl Future<Output = Result<Value, ExecFailure>> + Send {
+    /// Reads how `job`'s resource runs now, such as a workload's replicas and
+    /// pods, without changing anything. An executor that cannot read it says
+    /// so.
+    fn runtime(
+        &self,
+        job: ProvisionJob,
+    ) -> impl Future<Output = Result<Value, ExecFailure>> + Send {
         let _ = job;
         async {
             Err(ExecFailure::Permanent(
@@ -1205,6 +1201,7 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                 output_schema: None,
                 deadline,
                 log: JobLog::discard(),
+                observe: Vec::new(),
             };
             let unknown = serde_json::to_string(&job.inputs).is_ok_and(|s| s.contains(UNKNOWN));
             let what = format!("the pinned version of `{}`", node.descriptor);
@@ -1324,6 +1321,7 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                     output_schema: None,
                     deadline,
                     log: JobLog::discard(),
+                    observe: Vec::new(),
                 },
                 snapshot: r.snapshot.clone(),
                 recovery: r.recovery.clone(),
@@ -2092,7 +2090,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                 def.driver_type
             ));
             let job = match self.job(node, *version, def, &fingerprint, &started, &log) {
-                Ok(job) => job,
+                Ok(job) => self.with_observed(job).await,
                 Err(error) => {
                     log.error(&error);
                     self.checkpoint(
@@ -2245,6 +2243,28 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
         }
     }
 
+    /// `job` with the resources whose secret outputs it uses, as they were
+    /// recorded when this deployment provisioned them, for the executor to
+    /// observe for current secrets. Without them, it uses the stored ones.
+    async fn with_observed(&self, mut job: ProvisionJob) -> ProvisionJob {
+        let uses_outputs = job
+            .inputs
+            .sources
+            .iter()
+            .any(|(_, s)| matches!(s, SecretSource::Output { .. }));
+        if !uses_outputs {
+            return job;
+        }
+        let c = job.context.clone();
+        let (org, app, env) = (c.org.as_str(), c.app.as_str(), c.env.as_str());
+        if let Ok(active) = self.store.active_resources(org, app, env).await {
+            job.observe = runtime::observed(&job, &active, |r| {
+                runtime::recorded_job(org, app, env, c.env_type.as_str(), r, self.deadline).ok()
+            });
+        }
+        job
+    }
+
     /// Resolves the node's inputs into a job.
     fn job(
         &self,
@@ -2324,6 +2344,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
             output_schema: self.deployment.output_schema(&node.descriptor.ty),
             deadline: self.deadline,
             log: log.clone(),
+            observe: Vec::new(),
         })
     }
 

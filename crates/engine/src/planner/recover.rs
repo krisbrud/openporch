@@ -327,7 +327,7 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
         let output_schema = self
             .recorded_type(org, app, env, &op.deployment_id, &descriptor)
             .await?;
-        Ok(ProvisionJob {
+        let mut job = ProvisionJob {
             operation_id: op.operation_id.clone(),
             attempt: op.attempt,
             descriptor: descriptor.clone(),
@@ -377,7 +377,17 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
             output_schema,
             deadline: Instant::now() + OBSERVE_TIMEOUT,
             log: JobLog::discard(),
-        })
+            observe: Vec::new(),
+        };
+        // The resources whose secret outputs it uses, such as its cluster,
+        // whose token may have expired since the operation started.
+        if let Ok(active) = self.store.active_resources(org, app, env).await {
+            let deadline = job.deadline;
+            job.observe = super::runtime::observed(&job, &active, |s| {
+                super::runtime::recorded_job(org, app, env, env_type.as_str(), s, deadline).ok()
+            });
+        }
+        Ok(job)
     }
 }
 

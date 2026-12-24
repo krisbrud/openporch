@@ -41,12 +41,9 @@ pub(super) struct Fake {
 
 impl Executor for Fake {
     /// Every workload runs 2 of 3 replicas.
-    async fn runtime(
-        &self,
-        job: openporch_engine::planner::RuntimeJob,
-    ) -> Result<Value, ExecFailure> {
+    async fn runtime(&self, job: ProvisionJob) -> Result<Value, ExecFailure> {
         Ok(
-            json!({"kind": "Deployment", "name": job.job.descriptor.id.to_string(),
+            json!({"kind": "Deployment", "name": job.descriptor.id.to_string(),
             "replicas": 3, "available": 2, "pods": [{"phase": "Running", "ready": true},
             {"phase": "Running", "ready": true}, {"phase": "Pending", "ready": false}]}),
         )

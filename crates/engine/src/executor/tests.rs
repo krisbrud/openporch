@@ -92,6 +92,9 @@ struct FakeDriver {
     /// The password `get` reports, when it differs from the one `put` made,
     /// as a short-lived credential does.
     observed_password: Mutex<Option<String>>,
+    /// Whether its secret outputs count as short-lived, so that resources
+    /// using them observe it first.
+    short_lived: Mutex<bool>,
 }
 
 impl FakeDriver {
@@ -128,6 +131,7 @@ impl FakeDriver {
             gets: Mutex::new(Vec::new()),
             manifests: Mutex::new(Vec::new()),
             observed_password: Mutex::new(None),
+            short_lived: Mutex::new(false),
         })
     }
 
@@ -194,6 +198,10 @@ fn secret_values(req: &DriverRequest) -> Vec<String> {
 impl Driver for FakeDriver {
     fn info(&self) -> &DriverInfo {
         &self.info
+    }
+
+    fn short_lived_secrets(&self) -> bool {
+        *self.short_lived.lock().unwrap()
     }
 
     fn plan<'a>(&'a self, _req: &'a DriverRequest) -> DriverFuture<'a, Plan> {
@@ -662,12 +670,24 @@ impl Fixture {
         defs: &[ResourceDefinition],
         checks: Arc<dyn PermitCheck>,
     ) -> (Deployment, BTreeMap<Descriptor, Outcome>) {
+        self.deploy_workloads(defs, checks, &[WEB]).await
+    }
+
+    /// [`Self::deploy`] of the workloads `docs`: none deletes everything.
+    async fn deploy_workloads(
+        &self,
+        defs: &[ResourceDefinition],
+        checks: Arc<dyn PermitCheck>,
+        docs: &[&str],
+    ) -> (Deployment, BTreeMap<Descriptor, Outcome>) {
         let mut set = DeploymentSet::default();
-        let c = Workload::parse(WEB, None)
-            .unwrap()
-            .to_module(&builtin_types())
-            .unwrap();
-        set.modules.insert(c.id, c.module);
+        for doc in docs {
+            let c = Workload::parse(doc, None)
+                .unwrap()
+                .to_module(&builtin_types())
+                .unwrap();
+            set.modules.insert(c.id, c.module);
+        }
         let (org, app, env, env_type) = (
             ORG.parse().unwrap(),
             "shop".parse().unwrap(),
@@ -982,6 +1002,7 @@ async fn runtime_status_uses_current_secret_outputs() {
     let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
     all_provisioned(&outcomes);
     *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    *f.driver.short_lived.lock().unwrap() = true;
     let planner = Planner::new(
         f.store.clone(),
         Arc::new(f.executor(allow())),
@@ -1007,6 +1028,110 @@ async fn runtime_status_uses_current_secret_outputs() {
     assert_eq!(status["stored"], true, "{status}");
 }
 
+/// Whether `req` is the workload's: the only resource with the API token.
+fn is_workload(req: &DriverRequest) -> bool {
+    secret_values(req).iter().any(|v| v.contains(TOKEN))
+}
+
+/// A workload changed, or deleted, after the secret outputs it uses were
+/// stored gets current ones from a dependency whose driver returns
+/// short-lived secrets, such as a cluster's token; nothing is stored.
+#[tokio::test]
+async fn changes_and_deletions_use_current_short_lived_secrets() {
+    let f = Fixture::new().await;
+    let defs = f.define(plain_pg(), "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    let workload_put = || {
+        let puts = f.driver.puts();
+        let put = puts.iter().rev().find(|r| is_workload(r)).cloned().unwrap();
+        secret_values(&put).join(", ")
+    };
+    // Secrets that last: the stored ones, without observing anything.
+    *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    let gets = f.driver.gets.lock().unwrap().len();
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    assert!(workload_put().contains(PASSWORD));
+    assert_eq!(f.driver.gets.lock().unwrap().len(), gets);
+
+    // Short-lived ones are observed anew before the change.
+    *f.driver.short_lived.lock().unwrap() = true;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    let secrets = workload_put();
+    assert!(
+        secrets.contains(FRESH) && !secrets.contains(PASSWORD),
+        "{secrets}"
+    );
+    let db = f.active(DB).await;
+    let password = &db.secret_outputs["password"];
+    assert_eq!(f.secrets.read(password).await.unwrap().expose(), PASSWORD);
+
+    // One that cannot be observed leaves the stored ones in use.
+    *f.driver.get_fails.lock().unwrap() = true;
+    let (deployment, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    assert!(workload_put().contains(PASSWORD));
+    assert!(
+        f.recorded(&deployment)
+            .await
+            .contains("could not be observed"),
+        "no warning"
+    );
+    *f.driver.get_fails.lock().unwrap() = false;
+
+    // And before the deletion, while the dependency is still there.
+    let (_, outcomes) = f.deploy_workloads(&defs, allow(), &[]).await;
+    assert!(
+        matches!(
+            outcomes[&Descriptor::parse(WORKLOAD).unwrap()],
+            Outcome::Deleted
+        ),
+        "{outcomes:?}"
+    );
+    let deletes = f.driver.deletes.lock().unwrap().clone();
+    let workload = deletes
+        .iter()
+        .find(|r| is_workload(r))
+        .expect("the workload was deleted");
+    let secrets = secret_values(workload).join(", ");
+    assert!(
+        secrets.contains(FRESH) && !secrets.contains(PASSWORD),
+        "{secrets}"
+    );
+}
+
+/// Recovery observes a workload with current short-lived secrets too: the
+/// operation it recovers may have outlasted them.
+#[tokio::test]
+async fn recovery_observes_with_current_short_lived_secrets() {
+    let f = Fixture::new().await;
+    let defs = f.define(plain_pg(), "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    let db = f.active(DB).await;
+    let web = f.active(WORKLOAD).await;
+    let mut job = provision_job(&web, web.guresid.parse().unwrap());
+    job.descriptor = Descriptor::parse(WORKLOAD).unwrap();
+    job.definition_id = "workloads".parse().unwrap();
+    job.observe = vec![provision_job(&db, db.guresid.parse().unwrap())];
+    *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    *f.driver.short_lived.lock().unwrap() = true;
+    f.executor(allow())
+        .observe(job, false)
+        .await
+        .result
+        .unwrap();
+    let gets = f.driver.gets.lock().unwrap().clone();
+    let observed = gets.iter().rev().find(|r| is_workload(r)).unwrap();
+    let secrets = secret_values(observed).join(", ");
+    assert!(
+        secrets.contains(FRESH) && !secrets.contains(PASSWORD),
+        "{secrets}"
+    );
+}
+
 /// A dependency whose definition no longer matches is not observed with
 /// the definition's secrets: the stored outputs are used instead.
 #[tokio::test]
@@ -1022,6 +1147,7 @@ async fn runtime_status_observes_only_dependencies_whose_definition_matches() {
     let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
     all_provisioned(&outcomes);
     *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    *f.driver.short_lived.lock().unwrap() = true;
     sqlx::query("UPDATE criteria SET app_id = 'billing' WHERE definition_id = 'pg'")
         .execute(f.store.pool())
         .await
@@ -1650,6 +1776,7 @@ fn provision_job(db: &openporch_store::ActiveResource, guresid: Guresid) -> Prov
         output_schema: None,
         deadline: Instant::now() + Duration::from_secs(60),
         log: JobLog::discard(),
+        observe: Vec::new(),
     }
 }
 
@@ -1768,6 +1895,7 @@ fn provision_job_empty() -> ProvisionJob {
         output_schema: None,
         deadline: Instant::now(),
         log: JobLog::discard(),
+        observe: Vec::new(),
     }
 }
 
