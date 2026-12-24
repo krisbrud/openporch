@@ -805,14 +805,41 @@ impl KubernetesWorkload {
         kind_name: &str,
         name: &str,
     ) -> Result<(), DriverError> {
-        match client.adopt_created_fields(path, object).await? {
-            Some(res) if !(200..300).contains(&res.status) => Err(answer(
-                client,
-                &format!("taking over the fields of {kind_name} `{name}`"),
-                &res,
-            )),
-            _ => Ok(()),
+        // Controllers change a new object right away (a Deployment's
+        // status), which fails the patch's version test: read it again and
+        // retry while it is the same object.
+        let uid = object["metadata"]["uid"].clone();
+        let mut object = object.clone();
+        for _ in 0..5 {
+            match client.adopt_created_fields(path, &object).await? {
+                Some(res) if matches!(res.status, 409 | 422) => {
+                    let again = client.get(path).await?;
+                    if again.status != 200 || again.body["metadata"]["uid"] != uid {
+                        return Err(answer(
+                            client,
+                            &format!("taking over the fields of {kind_name} `{name}`"),
+                            &res,
+                        ));
+                    }
+                    object = again.body;
+                }
+                Some(res) if !(200..300).contains(&res.status) => {
+                    return Err(answer(
+                        client,
+                        &format!("taking over the fields of {kind_name} `{name}`"),
+                        &res,
+                    ));
+                }
+                _ => return Ok(()),
+            }
         }
+        Err(DriverError::Transient {
+            retry_after: None,
+            message: format!(
+                "{kind_name} `{name}` kept changing while openporch took over its fields; \
+                 deploy again"
+            ),
+        })
     }
 
     async fn delete_object(
