@@ -651,10 +651,53 @@ impl KubernetesWorkload {
             // else's, and applying would take it over.
             let live = client.get(&path).await.map_err(|e| keep(e, &inventory))?;
             match live.status {
-                // An object this apply creates carries its ID; one that
-                // exists keeps the ID it was created with, so applying
-                // again changes nothing.
-                404 => object["metadata"]["annotations"][APPLY_ID] = apply_id.clone().into(),
+                // A missing object is created, which fails rather than
+                // changes an object someone else made in the meantime. It
+                // carries the apply's ID.
+                404 => {
+                    object["metadata"]["annotations"][APPLY_ID] = apply_id.clone().into();
+                    let res = match client
+                        .create(&kind.collection(&inputs.namespace), &object)
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(e) => {
+                            // The answer may be lost though the create landed.
+                            if let Ok(found) = client.get(&path).await
+                                && found.status == 200
+                                && applied_by_us(&found.body, &object, &apply_id)
+                            {
+                                inventory.record(owned(&kind, kind_name, name, &found.body));
+                            }
+                            return Err(keep(e, &inventory));
+                        }
+                    };
+                    match res.status {
+                        200..=299 => {}
+                        409 => {
+                            return Err(keep(
+                                not_ours(kind_name, name, &inputs.namespace),
+                                &inventory,
+                            ));
+                        }
+                        _ => {
+                            return Err(keep(
+                                answer(&client, &format!("creating {kind_name} `{name}`"), &res),
+                                &inventory,
+                            ));
+                        }
+                    }
+                    let made = owned(&kind, kind_name, name, &res.body);
+                    inventory.record(made.clone());
+                    applied.push(made);
+                    self.adopt_fields(&client, &path, &res.body, kind_name, name)
+                        .await
+                        .map_err(|e| keep(e, &inventory))?;
+                    req.log.line(&format!("created {kind_name} `{name}`"));
+                    continue;
+                }
+                // One that exists keeps the ID it was created with, so
+                // applying again changes nothing.
                 200 => {
                     if let Some(id) = live.body["metadata"]["annotations"][APPLY_ID].as_str() {
                         object["metadata"]["annotations"][APPLY_ID] = id.into();
@@ -671,15 +714,15 @@ impl KubernetesWorkload {
                     };
                     if !ours {
                         return Err(keep(
-                            invalid(format!(
-                                "{kind_name} `{name}` in namespace `{}` exists but openporch did \
-                                 not create it for this workload; delete or rename it, or give \
-                                 the workload another ID",
-                                inputs.namespace
-                            )),
+                            not_ours(kind_name, name, &inputs.namespace),
                             &inventory,
                         ));
                     }
+                    // A create whose follow-up was lost left the fields
+                    // recorded as an update.
+                    self.adopt_fields(&client, &path, &live.body, kind_name, name)
+                        .await
+                        .map_err(|e| keep(e, &inventory))?;
                 }
                 _ => {
                     return Err(keep(
@@ -698,15 +741,7 @@ impl KubernetesWorkload {
                         && found.status == 200
                         && applied_by_us(&found.body, &object, &apply_id)
                     {
-                        inventory.record(Owned {
-                            api_version: kind.api_version.clone(),
-                            kind: kind_name.to_owned(),
-                            name: name.to_owned(),
-                            uid: found.body["metadata"]["uid"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        });
+                        inventory.record(owned(&kind, kind_name, name, &found.body));
                     }
                     return Err(keep(e, &inventory));
                 }
@@ -718,17 +753,9 @@ impl KubernetesWorkload {
                         .with_cookie(cookie),
                 );
             }
-            let owned = Owned {
-                api_version: kind.api_version.clone(),
-                kind: kind_name.to_owned(),
-                name: name.to_owned(),
-                uid: res.body["metadata"]["uid"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            };
-            inventory.record(owned.clone());
-            applied.push(owned);
+            let made = owned(&kind, kind_name, name, &res.body);
+            inventory.record(made.clone());
+            applied.push(made);
             req.log.line(&format!("applied {kind_name} `{name}`"));
         }
 
@@ -766,6 +793,26 @@ impl KubernetesWorkload {
             poll_after: POLL,
             cookie: Some(cookie),
         })
+    }
+
+    /// Makes the fields a create recorded as an update applied ones, so the
+    /// next apply owns them.
+    async fn adopt_fields(
+        &self,
+        client: &KubeClient,
+        path: &str,
+        object: &Value,
+        kind_name: &str,
+        name: &str,
+    ) -> Result<(), DriverError> {
+        match client.adopt_created_fields(path, object).await? {
+            Some(res) if !(200..300).contains(&res.status) => Err(answer(
+                client,
+                &format!("taking over the fields of {kind_name} `{name}`"),
+                &res,
+            )),
+            _ => Ok(()),
+        }
     }
 
     async fn delete_object(
@@ -1111,6 +1158,27 @@ impl KubernetesWorkload {
     }
 }
 
+/// The inventory entry for `object`, as the API server returned it.
+fn owned(kind: &Kind, kind_name: &str, name: &str, object: &Value) -> Owned {
+    Owned {
+        api_version: kind.api_version.clone(),
+        kind: kind_name.to_owned(),
+        name: name.to_owned(),
+        uid: object["metadata"]["uid"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+/// The refusal to apply over an object openporch did not create.
+fn not_ours(kind_name: &str, name: &str, namespace: &str) -> DriverError {
+    invalid(format!(
+        "{kind_name} `{name}` in namespace `{namespace}` exists but openporch did not create it \
+         for this workload; delete or rename it, or give the workload another ID"
+    ))
+}
+
 /// A random 128-bit ID, in hex.
 fn random_id() -> String {
     let bytes: [u8; 16] = rand::random();
@@ -1182,7 +1250,7 @@ fn applied_by_us(found: &Value, rendered: &Value, apply_id: &str) -> bool {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|m| m["manager"] == super::client::FIELD_MANAGER && m["operation"] == "Apply");
+        .any(|m| m["manager"] == super::client::FIELD_MANAGER);
     same && managed
 }
 

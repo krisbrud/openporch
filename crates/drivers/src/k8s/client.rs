@@ -188,11 +188,16 @@ impl KubeClient {
             .await
     }
 
-    /// `POST path` with a JSON body, such as creating a namespace.
+    /// `POST path` with a JSON body as field manager `openporch`, such as
+    /// creating a namespace. Unlike an apply, it never changes an object
+    /// that exists: that is a `409`.
     pub async fn create(&self, path: &str, body: &Value) -> Result<KubeResponse, DriverError> {
         let req = self
             .http
-            .post(format!("{}{path}", self.server))
+            .post(format!(
+                "{}{path}?fieldManager={FIELD_MANAGER}",
+                self.server
+            ))
             .header("content-type", "application/json")
             .body(body.to_string());
         self.send(req, path).await
@@ -222,6 +227,50 @@ impl KubeClient {
             // JSON is YAML.
             .body(object.to_string());
         self.send(req, path).await
+    }
+
+    /// Makes the fields `openporch` set by creating `object` (at `path`)
+    /// fields it applied, so later applies own them; a create records its
+    /// fields as an update. Only while `object` is unchanged. `None` when
+    /// there is nothing to change.
+    pub async fn adopt_created_fields(
+        &self,
+        path: &str,
+        object: &Value,
+    ) -> Result<Option<KubeResponse>, DriverError> {
+        let Some(fields) = object["metadata"]["managedFields"].as_array() else {
+            return Ok(None);
+        };
+        let ours = |m: &Value| m["manager"] == FIELD_MANAGER && m["subresource"].is_null();
+        let applied = fields.iter().any(|m| ours(m) && m["operation"] == "Apply");
+        let updated = fields.iter().any(|m| ours(m) && m["operation"] == "Update");
+        if applied || !updated {
+            return Ok(None);
+        }
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                if ours(&m) && m["operation"] == "Update" {
+                    m["operation"] = "Apply".into();
+                }
+                m
+            })
+            .collect();
+        let patch = serde_json::json!([
+            {"op": "test", "path": "/metadata/resourceVersion",
+                "value": object["metadata"]["resourceVersion"]},
+            {"op": "replace", "path": "/metadata/managedFields", "value": fields},
+        ]);
+        let req = self
+            .http
+            .patch(format!(
+                "{}{path}?fieldManager={FIELD_MANAGER}",
+                self.server
+            ))
+            .header("content-type", "application/json-patch+json")
+            .body(patch.to_string());
+        self.send(req, path).await.map(Some)
     }
 
     /// `DELETE path`, only if the object still has `uid` when one is given,

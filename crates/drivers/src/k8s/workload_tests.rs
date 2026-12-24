@@ -522,6 +522,16 @@ async fn real_kubernetes_workload() {
     // The apply that created it left its ID, which the next apply keeps.
     let apply_id = d["metadata"]["annotations"][APPLY_ID].clone();
     assert!(apply_id.is_string(), "{d}");
+    // It was created, which never changes someone else's object, and the
+    // fields the create recorded as an update are now openporch's apply.
+    let ops: Vec<&str> = d["metadata"]["managedFields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["manager"] == "openporch")
+        .filter_map(|m| m["operation"].as_str())
+        .collect();
+    assert_eq!(ops, ["Apply"], "{d}");
     let inv: Inventory = serde_json::from_str(&req.cookie.as_ref().unwrap().data).unwrap();
     assert!(inv.applying.is_empty());
     deploy(&driver, &mut req).await.unwrap();

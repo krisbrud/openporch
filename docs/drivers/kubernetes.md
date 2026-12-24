@@ -69,9 +69,12 @@ service accounts cannot be requested.
    as not owned. Until namespaces become a shared
    resource (task 9.3 part 2), a second workload in the same namespace adopts
    it.
-2. **Server-side apply.** Each object is applied with field manager
-   `openporch` and without forcing conflicts, and only to an object that is
-   the workload's: one the inventory records with the same UID, or none.
+2. **Server-side apply.** A missing object is created (`POST`), which fails
+   rather than changes an object someone else made in the meantime; its
+   fields are then recorded as applied by `openporch`. An existing object is
+   applied with field manager `openporch` and without forcing conflicts, and
+   only when it is the workload's: one the inventory records with the same
+   UID.
    Each apply annotates its objects with a random ID
    (`openporch.dev/apply-id`) that the cookie keeps until it finishes, so a
    retry after a lost answer recognizes an object that apply made; labels
