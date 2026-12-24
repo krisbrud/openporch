@@ -500,11 +500,20 @@ impl KubernetesWorkload {
             .manifests
             .iter()
             .filter(|m| matches!(m.location.as_str(), "container" | "volume" | "pod"))
-            .map(|m| PodPatch {
-                location: m.location.clone(),
-                data: m.data.clone(),
+            .map(|m| {
+                if m.data.is_object() {
+                    Ok(PodPatch {
+                        location: m.location.clone(),
+                        data: m.data.clone(),
+                    })
+                } else {
+                    Err(invalid(format!(
+                        "a `{}` manifest of resource `{}` must be a map",
+                        m.location, m.source
+                    )))
+                }
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let rendered = openporch_k8s::render(&Input {
             app: &req.context.app,
             env: &req.context.env,

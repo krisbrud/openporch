@@ -299,7 +299,8 @@ pub struct JobInputs {
     /// belong to the definition.
     #[serde(default)]
     pub sources: Vec<(SecretRef, SecretSource)>,
-    /// For a workload, the manifests its dependencies returned.
+    /// For a workload, the manifests the resources it depends on, directly or
+    /// not, returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifests: Vec<ResourceManifest>,
 }
@@ -2475,7 +2476,9 @@ fn add_dependency_outputs(params: &mut Value, scope: &MapScope) {
 
 /// The manifests the resources `node` depends on returned, directly or
 /// through other resources, each naming the resource it came from. Resources
-/// it does not depend on, such as another workload's, give it none.
+/// it does not depend on give it none, and neither does another workload or
+/// anything reached only through one: what another workload uses, such as its
+/// ServiceAccount, is not this workload's.
 fn workload_manifests(
     graph: &openporch_core::graph::ResourceGraph,
     node: &Node,
@@ -2484,7 +2487,7 @@ fn workload_manifests(
     let mut seen = BTreeSet::new();
     let mut pending: Vec<&Descriptor> = node.depends_on.iter().collect();
     while let Some(d) = pending.pop() {
-        if !seen.insert(d.clone()) {
+        if d.ty.as_str() == "workload" || !seen.insert(d.clone()) {
             continue;
         }
         if let Some(n) = graph.nodes.get(d) {

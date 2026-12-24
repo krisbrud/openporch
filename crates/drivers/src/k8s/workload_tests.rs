@@ -1251,6 +1251,7 @@ async fn manifests_from_resources_are_refused_before_any_call() {
             )],
             "`metadata.annotations` must be a map",
         ),
+        (vec![manifest("pod", json!("runner"))], "must be a map"),
     ];
     for (manifests, expected) in cases {
         let mut req = offline(web());

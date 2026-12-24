@@ -2424,10 +2424,14 @@ fn a_workload_gets_the_manifests_of_everything_it_depends_on() {
     let db = "postgres.default#modules.web.externals.db";
     let sa = "k8s-service-account.default#sa";
     let other = "k8s-service-account.default#other";
+    let api = "workload.default#modules.api";
+    let api_sa = "k8s-service-account.default#api-sa";
     let graph = openporch_core::graph::ResourceGraph {
         nodes: [
             node(web, &[db]),
-            node(db, &[sa]),
+            node(db, &[sa, api]),
+            node(api, &[api_sa]),
+            node(api_sa, &[]),
             node(sa, &[]),
             node(other, &[]),
         ]
@@ -2436,7 +2440,7 @@ fn a_workload_gets_the_manifests_of_everything_it_depends_on() {
         .collect(),
         layers: Vec::new(),
     };
-    let done: BTreeMap<Descriptor, Done> = [(sa, "1"), (other, "2"), (db, "3")]
+    let done: BTreeMap<Descriptor, Done> = [(sa, "1"), (other, "2"), (db, "3"), (api_sa, "4")]
         .into_iter()
         .map(|(d, g)| {
             let outputs = ResourceOutputs {
