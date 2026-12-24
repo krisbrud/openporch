@@ -728,6 +728,38 @@ async fn real_adopted_namespace() {
     assert!(!inv.namespace_owned);
     assert_eq!(inv.namespace_uid, created.body["metadata"]["uid"]);
 
+    // An object of the same name with another UID is not the workload's.
+    let svc = format!("/api/v1/namespaces/{ns}/services/web");
+    c.client.delete(&svc, None).await.unwrap();
+    for _ in 0..50 {
+        if status(&c, &svc).await == 404 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let other = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"},
+        "spec": {"ports": [{"port": 80}]}});
+    let made = c
+        .client
+        .create(&format!("/api/v1/namespaces/{ns}/services"), &other)
+        .await
+        .unwrap();
+    assert_eq!(made.status, 201, "{}", made.body);
+    match driver.get(&req).await.unwrap() {
+        Observation::Failed { error } => {
+            assert!(error.to_string().contains("were replaced"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // Its removal leaves the replacement alone.
+    assert!(matches!(
+        driver.delete(&req).await.unwrap(),
+        DeleteOutcome::Deleted
+    ));
+    assert_eq!(status(&c, &svc).await, 200);
+    c.client.delete(&svc, None).await.unwrap();
+    deploy(&driver, &mut req).await.unwrap();
+
     // Removal deletes the workload's objects and keeps the adopted namespace.
     assert!(matches!(
         driver.delete(&req).await.unwrap(),

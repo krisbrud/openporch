@@ -716,7 +716,10 @@ impl KubernetesWorkload {
             let res = client
                 .get(&kind.object(&inventory.namespace, &o.name))
                 .await?;
+            // An object of the same name with another UID replaced ours.
+            let replaced = !o.uid.is_empty() && res.body["metadata"]["uid"] != o.uid.as_str();
             match res.status {
+                200 if replaced => {}
                 200 => {
                     present += 1;
                     if o.kind == "Deployment" {
@@ -752,7 +755,7 @@ impl KubernetesWorkload {
         if present < inventory.objects.len() {
             return Ok(Observation::Failed {
                 error: invalid(format!(
-                    "{} of the workload's {} objects in namespace `{}` are missing; deploy again \
+                    "{} of the workload's {} objects in namespace `{}` are missing or were replaced; deploy again \
                      to restore them",
                     inventory.objects.len() - present,
                     inventory.objects.len(),
