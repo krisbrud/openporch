@@ -450,6 +450,15 @@ fn unresolved_placeholders_are_checked_once_resolved() {
     two["triggers"]["weekly"] = json!({"schedule": {"cron": "0 3 * * 0"}});
     let e = preflight_unresolved(&two).unwrap_err();
     assert!(e.0.contains("2 schedules"), "{e}");
+    // A schema error elsewhere than at a placeholder is not deferred.
+    let mut broken = web(json!({"service": {"ports": {"http": {"port": "${values.port}"}}}}));
+    broken["containers"]["main"]["command"] = json!("not a list");
+    let e = preflight_unresolved(&broken).unwrap_err();
+    assert!(e.0.contains("not valid"), "{e}");
+    let e = preflight_unresolved(&web(json!({"target": {"kubernetes": {
+        "pod": {"labels": {"zone": "${values.zone}"}}, "replica": 2}}})))
+    .unwrap_err();
+    assert!(e.0.contains("`target.kubernetes` is not valid"), "{e}");
     let mut function = web(json!({"variables": {"A": "${values.a}"}}));
     function["function"] = json!({"runtime": "nodejs22.x"});
     let e = preflight_unresolved(&function).unwrap_err();

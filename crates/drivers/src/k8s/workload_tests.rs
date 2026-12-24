@@ -787,13 +787,18 @@ fn only_objects_nobody_in_the_namespace_owns_keep_it() {
         ("endpoints".to_owned(), obj("api", "ep", None)),
         ("endpointslices".to_owned(), obj("api-x", "es", Some("svc"))),
         ("configmaps".to_owned(), obj("kube-root-ca.crt", "ca", None)),
+        ("secrets".to_owned(), {
+            let mut token = obj("long-lived", "t1", None);
+            token["type"] = "kubernetes.io/service-account-token".into();
+            token
+        }),
         ("widgets".to_owned(), obj("mine", "w1", None)),
         ("pods".to_owned(), obj("mine-0", "p1", Some("w1"))),
         ("pods".to_owned(), obj("orphan", "p2", Some("gone"))),
     ];
     assert_eq!(
         super::foreign(&inventory, &items),
-        ["widgets `mine`", "pods `orphan`"]
+        ["secrets `long-lived`", "widgets `mine`", "pods `orphan`"]
     );
 }
 
@@ -804,19 +809,28 @@ fn a_pod_whose_container_stopped_keeps_the_workload_from_being_ready() {
     let leaving = json!({"metadata": {"name": "web-0", "deletionTimestamp": "now"},
         "status": {"containerStatuses": [{"name": "main", "ready": false, "state": {"terminated": {}}}]}});
     assert_eq!(
-        super::ready_pods(&json!({"items": [running.clone(), leaving]})).unwrap(),
+        super::ready_pods(&json!({"items": [running.clone(), leaving.clone()]}), 1).unwrap(),
         "u1:2"
     );
     let crashed = json!({"metadata": {"name": "web-2"}, "status": {"containerStatuses": [
         {"name": "main", "ready": false,
          "state": {"terminated": {"reason": "Error", "exitCode": 3}}}]}});
     assert_eq!(
-        super::ready_pods(&json!({"items": [running, crashed]})).unwrap_err(),
+        super::ready_pods(&json!({"items": [running.clone(), crashed]}), 1).unwrap_err(),
         "pod `web-2` is not ready: container `main` terminated: Error (exit code 3)"
     );
     let pending = json!({"metadata": {"name": "web-3"}, "status": {}});
     assert_eq!(
-        super::ready_pods(&json!({"items": [pending]})).unwrap_err(),
+        super::ready_pods(&json!({"items": [pending]}), 1).unwrap_err(),
         "pod `web-3` is not ready"
+    );
+    // A stale Deployment status is not enough: the pods must be there.
+    assert_eq!(
+        super::ready_pods(&json!({"items": [leaving]}), 1).unwrap_err(),
+        "0 of 1 pods are running and ready"
+    );
+    assert_eq!(
+        super::ready_pods(&json!({"items": [running]}), 2).unwrap_err(),
+        "1 of 2 pods are running and ready"
     );
 }

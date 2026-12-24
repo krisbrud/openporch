@@ -222,24 +222,53 @@ pub fn preflight(spec: &Value) -> Result<Shape, RenderError> {
 /// placeholders (`${...}`) resolve to, for a workload not resolved yet. What
 /// depends on a placeholder's value is left to [`preflight`] once resolved.
 pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
-    let unresolved = |v: &Value| v.to_string().contains("${");
     if !unresolved(spec) {
         return preflight(spec).map(|_| ());
     }
-    let spec = match parse(spec) {
-        Ok(spec) => spec,
-        // A placeholder may stand where a number or a list goes.
-        Err(e) if e.0.starts_with(NOT_VALID) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if !spec
-        .target
-        .as_ref()
-        .is_some_and(|t| unresolved(&Value::Object(t.clone())))
-    {
-        target(&spec)?;
+    if waits_on_placeholder::<Spec>(spec) {
+        return Ok(());
+    }
+    let spec = parse(spec)?;
+    if let Some(t) = &spec.target {
+        let t = Value::Object(t.clone());
+        let fragment = t.get("kubernetes").unwrap_or(&Value::Null);
+        if !unresolved(fragment) {
+            target(&spec)?;
+        } else if !waits_on_placeholder::<Target>(fragment) {
+            // The fragment's shape does not depend on its placeholders, but
+            // its values do: check only that it parses.
+            serde_json::from_value::<Target>(fragment.clone())
+                .map_err(|e| RenderError(format!("`target.kubernetes` is not valid: {e}")))?;
+        }
     }
     shape(&spec, false).map(|_| ())
+}
+
+fn unresolved(v: &Value) -> bool {
+    v.to_string().contains("${")
+}
+
+/// Whether `v` fails to parse as a `T` at a value holding a placeholder,
+/// which may parse once resolved (a number written as `${values.port}`).
+fn waits_on_placeholder<T: serde::de::DeserializeOwned>(v: &Value) -> bool {
+    let Err(e) = serde_path_to_error::deserialize::<_, T>(v.clone()) else {
+        return false;
+    };
+    let mut at = v;
+    for segment in e.path().iter() {
+        let next = match segment {
+            serde_path_to_error::Segment::Map { key } => at.get(key),
+            serde_path_to_error::Segment::Seq { index } => at.get(index),
+            _ => None,
+        };
+        match next {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    // The error is placed at the innermost value the path reaches; the
+    // document itself does not count.
+    !std::ptr::eq(at, v) && unresolved(at)
 }
 
 const NOT_VALID: &str = "the workload document is not valid";

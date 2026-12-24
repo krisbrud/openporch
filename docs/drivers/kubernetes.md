@@ -81,8 +81,9 @@ service accounts cannot be requested.
    needs a permit for that plan; updates and creations need none.
 4. **Readiness.** With `deploy.status: available` (the default) a Deployment
    is ready once Kubernetes has observed the new generation and every desired
-   replica is updated and available, and every pod it selects that is not
-   being deleted has all its containers running and ready, with the same
+   replica is updated and available, and at least that many pods it selects
+   are not being deleted and have all their containers running and ready
+   (and no such pod is not), with the same
    pods and restart counts at two checks in a row, within `deploy.timeout`
    (default `5m`). The Deployment's status lags its pods, so a container that
    exits right after starting would otherwise count as available.

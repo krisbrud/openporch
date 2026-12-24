@@ -497,13 +497,21 @@ impl KubernetesWorkload {
         inventory.ready_by = now() + timeout.as_secs();
         inventory.wait = wait;
         let mut applied = Vec::new();
+        // Every failure from here on carries the inventory, so a retry
+        // knows the namespace and what was applied.
+        let keep =
+            |e: DriverError, inventory: &Inventory| e.with_cookie(write_cookie(inventory).ok());
         for object in &rendered.objects {
-            let kind = self.kind_of(&client, object).await?;
+            let kind = self
+                .kind_of(&client, object)
+                .await
+                .map_err(|e| keep(e, &inventory))?;
             let kind_name = object["kind"].as_str().unwrap_or_default();
             let name = object["metadata"]["name"].as_str().unwrap_or_default();
             let res = client
                 .apply(&kind.object(&inputs.namespace, name), object)
-                .await?;
+                .await
+                .map_err(|e| keep(e, &inventory))?;
             if !(200..300).contains(&res.status) {
                 let cookie = write_cookie(&inventory).ok();
                 return Err(
@@ -657,7 +665,8 @@ impl KubernetesWorkload {
             if res.status != 200 {
                 return Err(answer(&client, "listing the workload's pods", &res));
             }
-            match ready_pods(&res.body) {
+            let desired = d["spec"]["replicas"].as_u64().unwrap_or(1);
+            match ready_pods(&res.body, desired) {
                 Err(reason) => state = DeploymentState::Progressing(reason),
                 Ok(seen) if seen == inventory.ready_pods => {}
                 Ok(seen) => {
@@ -917,7 +926,7 @@ fn foreign(inventory: &Inventory, items: &[(String, Value)]) -> Vec<String> {
         let default = matches!(
             (plural.as_str(), name),
             ("configmaps", "kube-root-ca.crt") | ("serviceaccounts", "default")
-        ) || item["type"] == "kubernetes.io/service-account-token"
+        )
             // The endpoints controller names these after the Service.
             || (plural == "endpoints" && services.contains(&name));
         let owned = item["metadata"]["ownerReferences"]
@@ -991,9 +1000,9 @@ fn pods_path(inventory: &Inventory, deployment: &Value) -> String {
 }
 
 /// The workload's pods that are not being deleted, as UIDs with restart
-/// counts, when all of their containers run and are ready; otherwise why one
-/// is not ready.
-fn ready_pods(pods: &Value) -> Result<String, String> {
+/// counts, when all of their containers run and are ready and there are at
+/// least `desired` of them; otherwise why not.
+fn ready_pods(pods: &Value, desired: u64) -> Result<String, String> {
     let mut seen = Vec::new();
     for p in pods["items"]
         .as_array()
@@ -1024,6 +1033,12 @@ fn ready_pods(pods: &Value) -> Result<String, String> {
             "{}:{}",
             p["metadata"]["uid"].as_str().unwrap_or(name),
             restarts.join(",")
+        ));
+    }
+    if (seen.len() as u64) < desired {
+        return Err(format!(
+            "{} of {desired} pods are running and ready",
+            seen.len()
         ));
     }
     seen.sort();
