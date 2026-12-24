@@ -339,7 +339,10 @@ pub(crate) fn check_definition(
         ));
     }
     check_values(values).map_err(|e| e.to_string())?;
-    if !values.contains_key("name") {
+    if opt_str(values, "name", "input")
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
         return Err(format!("`{ID}` needs the input `name`"));
     }
     Ok(())

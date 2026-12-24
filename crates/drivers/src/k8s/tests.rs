@@ -225,6 +225,8 @@ fn definitions_are_checked_without_calls() {
     .unwrap();
     for (values, expected) in [
         (json!({"region": "eu-north-1"}), "needs the input `name`"),
+        (json!({"name": ""}), "needs the input `name`"),
+        (json!({"name": null}), "needs the input `name`"),
         (json!({"name": "../x"}), "not an EKS cluster name"),
         (json!({"name": "shop", "region": "EU"}), "not an AWS region"),
         (json!({"name": "shop", "server": "x"}), "unknown"),
