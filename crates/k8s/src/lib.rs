@@ -388,6 +388,14 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
     let spec = parse(input.spec)?;
     let target = target(&spec)?;
     let shape = shape(&spec)?;
+    // The CronJob controller names each Job `<cronjob>-<11 characters>`.
+    if matches!(shape, Shape::CronJob { .. }) && input.workload.len() > 52 {
+        return err(format!(
+            "workload `{}` runs on a schedule, so its name may have at most 52 characters, \
+             the limit Kubernetes sets for CronJobs",
+            input.workload
+        ));
+    }
     let secret_paths: BTreeSet<&[String]> = input.secret_paths.iter().map(Vec::as_slice).collect();
     let name = input.workload;
 

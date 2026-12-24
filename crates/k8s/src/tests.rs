@@ -383,6 +383,24 @@ fn pod_patches_merge_into_the_pod_spec() {
 }
 
 #[test]
+fn scheduled_workloads_have_short_names() {
+    let spec = json!({"containers": {"main": {"image": "busybox"}},
+        "triggers": {"nightly": {"schedule": {"cron": "0 3 * * *"}}}});
+    let long = "a".repeat(53);
+    let mut i = input(&spec, &[]);
+    i.workload = &long;
+    assert!(render(&i).unwrap_err().0.contains("at most 52 characters"));
+    let ok = "a".repeat(52);
+    i.workload = &ok;
+    render(&i).unwrap();
+    // A Deployment may use the whole 63.
+    let web = web(json!({}));
+    let mut i = input(&web, &[]);
+    i.workload = &long;
+    render(&i).unwrap();
+}
+
+#[test]
 fn schedule_time_zones_are_iana_names() {
     let nightly = |tz: &str| {
         json!({"containers": {"main": {"image": "busybox"}},
