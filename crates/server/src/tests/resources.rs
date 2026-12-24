@@ -40,6 +40,18 @@ pub(super) struct Fake {
 }
 
 impl Executor for Fake {
+    /// Every workload runs 2 of 3 replicas.
+    async fn runtime(
+        &self,
+        job: openporch_engine::planner::RuntimeJob,
+    ) -> Result<Value, ExecFailure> {
+        Ok(
+            json!({"kind": "Deployment", "name": job.job.descriptor.id.to_string(),
+            "replicas": 3, "available": 2, "pods": [{"phase": "Running", "ready": true},
+            {"phase": "Running", "ready": true}, {"phase": "Pending", "ready": false}]}),
+        )
+    }
+
     async fn provision(&self, job: ProvisionJob) -> Result<ProvisionResult, ExecFailure> {
         let ty = job.descriptor.ty.to_string();
         self.guresids
@@ -291,6 +303,46 @@ impl Server {
             .cloned()
             .unwrap_or_else(|| panic!("{descriptor} is not listed: {b}"))
     }
+}
+
+/// The runtime status names each workload with what its driver reports,
+/// for anyone who can read the application.
+#[tokio::test]
+async fn read_status() {
+    let s = server().await;
+    s.provisioning(Arc::default()).await;
+    let path = format!("{ENV_DEV}/runtime");
+    let (status, b) = s.get(&path, &s.admin).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    assert_eq!(b, json!({"workloads": []}));
+    let d = s.deploy_web("nginx:1", true).await;
+    assert_eq!(d["status"], "succeeded", "{d}");
+    let (status, b) = s.get(&path, &s.admin).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let workloads = b["workloads"].as_array().unwrap();
+    assert_eq!(workloads.len(), 1, "{b}");
+    assert_eq!(workloads[0]["id"], "web");
+    assert_eq!(workloads[0]["descriptor"], "workload.default#modules.web");
+    assert_eq!(workloads[0]["status"]["replicas"], 3);
+    assert_eq!(workloads[0]["status"]["available"], 2);
+
+    let viewer = s.member("vic", "member").await;
+    let (status, b) = s.get(&path, &viewer).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{b}");
+    let (status, b) = s
+        .post(
+            "/orgs/acme/apps/shop/users",
+            &s.admin,
+            json!({"id": "vic", "role": "viewer"}),
+        )
+        .await;
+    assert!(status.is_success(), "{b}");
+    let (status, b) = s.get(&path, &viewer).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let (status, b) = s
+        .get("/orgs/acme/apps/shop/envs/nope/runtime", &s.admin)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{b}");
 }
 
 #[tokio::test]

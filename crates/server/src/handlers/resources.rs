@@ -580,6 +580,69 @@ pub struct TombstoneList {
     pub tombstones: Vec<Tombstone>,
 }
 
+/// An environment's runtime status.
+#[derive(Debug, Serialize)]
+pub struct RuntimeView {
+    /// Each provisioned workload, by descriptor.
+    pub workloads: Vec<WorkloadRuntimeView>,
+}
+
+/// How one workload runs now.
+#[derive(Debug, Serialize)]
+pub struct WorkloadRuntimeView {
+    /// The workload's ID.
+    pub id: String,
+    /// Its resource descriptor.
+    pub descriptor: String,
+    /// The driver that runs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// What the driver reports, such as a Deployment's `replicas`,
+    /// `available` and pods.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Value>,
+    /// Why the status could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `GET /orgs/{org}/apps/{app}/envs/{env}/runtime`: how the environment's
+/// workloads run now, read live through their drivers, such as a
+/// Deployment's desired and available replicas and its pods' phases.
+pub async fn runtime(
+    State(state): State<AppState>,
+    Path((_, app, env)): Path<(String, String, String)>,
+) -> ApiResult<Json<RuntimeView>> {
+    let env = env_or_404(&state, &app, &env).await?;
+    let workloads = state
+        .runners
+        .runtime(state.org().to_owned(), env.app.clone(), env.id.clone())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code::OBSERVATION_FAILED, e))?;
+    Ok(Json(RuntimeView {
+        workloads: workloads
+            .into_iter()
+            .map(|w| {
+                let id = Descriptor::parse(&w.descriptor)
+                    .ok()
+                    .and_then(|d| d.id.as_str().strip_prefix("modules.").map(str::to_owned))
+                    .unwrap_or_else(|| w.descriptor.clone());
+                let (status, error) = match w.status {
+                    Ok(s) => (Some(s), None),
+                    Err(e) => (None, Some(e)),
+                };
+                WorkloadRuntimeView {
+                    id,
+                    descriptor: w.descriptor,
+                    driver: w.driver,
+                    status,
+                    error,
+                }
+            })
+            .collect(),
+    }))
+}
+
 /// `GET /orgs/{org}/apps/{app}/envs/{env}/tombstones`: what remains of the
 /// environment's deleted and detached resources.
 pub async fn tombstones(

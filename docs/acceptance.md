@@ -238,7 +238,7 @@ none is open.
 | Service account injection | covered | `crates/drivers/src/k8s/workload_tests.rs::real_shared_service_account` (a resource's ServiceAccount is applied and the Deployment's pod template uses it through a `pod` manifest; kind in CI), `crates/drivers/src/k8s/workload_tests.rs::manifests_from_resources_are_planned_and_merged_into_the_pod`, `crates/engine/src/executor/tests.rs::a_workload_receives_its_dependencies_manifests` |
 | Crash-looping container | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (a container that exits fails after `deploy.timeout` with the pod's `CrashLoopBackOff` or exit code; kind in CI, with pods), `crates/drivers/src/k8s/workload_tests.rs::pod_status_tells_why_a_container_does_not_run` |
 | Remove a workload | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (removal deletes the Deployment, Service and Secret by recorded UID; the Service is pruned with a permit when ports go away; kind in CI), `crates/drivers/src/k8s/workload_tests.rs::pruning_needs_a_permit_for_the_plan` |
-| Read status | deferred | Group 9 |
+| Read status | covered | `crates/server/src/tests/resources.rs::read_status` (the route returns each workload's `replicas: 3, available: 2` as its executor reads them; viewers may read it), `crates/drivers/src/k8s/workload_tests.rs::runtime_status_reports_replicas_and_pod_phases` (a Deployment with 2 of 3 replicas available), `crates/drivers/src/k8s/workload_tests.rs::real_runtime_status` (replica counts and pod phases of a deployed workload; kind in CI), `crates/engine/src/executor/tests.rs::runtime_status_uses_current_secret_outputs` |
 | Shared service account | covered | `crates/drivers/src/k8s/workload_tests.rs::real_shared_service_account` (two workloads use one ServiceAccount; removing one keeps it for the other, and it is deleted once the other stops using it; kind in CI) |
 | Field conflict | covered | `crates/drivers/src/k8s/workload_tests.rs::real_kubernetes_workload` (another field manager owning `spec.replicas` makes the apply fail with `409` without forcing, and its value stays; kind in CI) |
 
@@ -434,4 +434,4 @@ none is open.
 
 ## Totals
 
-274 scenarios: 260 covered, 10 manual, 4 deferred, 0 gaps.
+274 scenarios: 261 covered, 10 manual, 3 deferred, 0 gaps.

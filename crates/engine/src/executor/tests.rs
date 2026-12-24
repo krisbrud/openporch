@@ -44,6 +44,8 @@ const MASTER: &str = "master-plaintext-31";
 const TOKEN: &str = "token-plaintext-59";
 const ACCOUNT_KEY: &str = "account-key-plaintext-73";
 const PASSWORD: &str = "password-plaintext-47";
+/// The password the driver reports when observed anew.
+const FRESH: &str = "fresh-plaintext-61";
 /// The plaintext of `prod/db-password` in the AWS store.
 const EXTERNAL: &str = "external-plaintext-89";
 
@@ -87,6 +89,9 @@ struct FakeDriver {
     gets: Mutex<Vec<DriverRequest>>,
     /// The manifests `put` returns for resources other than workloads.
     manifests: Mutex<Vec<openporch_drivers::Manifest>>,
+    /// The password `get` reports, when it differs from the one `put` made,
+    /// as a short-lived credential does.
+    observed_password: Mutex<Option<String>>,
 }
 
 impl FakeDriver {
@@ -122,6 +127,7 @@ impl FakeDriver {
             conflict: Mutex::new(false),
             gets: Mutex::new(Vec::new()),
             manifests: Mutex::new(Vec::new()),
+            observed_password: Mutex::new(None),
         })
     }
 
@@ -253,6 +259,7 @@ impl Driver for FakeDriver {
         let unsure = *self.unsure.lock().unwrap();
         let cookie = self.observed_cookie.lock().unwrap().clone();
         let fails = *self.get_fails.lock().unwrap();
+        let observed_password = self.observed_password.lock().unwrap().clone();
         Box::pin(async move {
             if fails {
                 return Err(DriverError::Transient {
@@ -274,8 +281,24 @@ impl Driver for FakeDriver {
             outputs.values.insert("port".into(), json!(5432));
             let mut secrets = outputs.secrets.expose().clone();
             secrets.insert("username".into(), json!("shop"));
+            if let Some(p) = observed_password {
+                secrets.insert("password".into(), json!(p));
+            }
             outputs.secrets = SecretMap::new(secrets);
             Ok(Observation::Ready { outputs, cookie })
+        })
+    }
+
+    /// Which of the passwords the workload received, and, as a careless
+    /// driver might, the secret itself.
+    fn status<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Value> {
+        Box::pin(async move {
+            let secrets = secret_values(req).join(", ");
+            Ok(json!({
+                "fresh": secrets.contains(FRESH),
+                "stored": secrets.contains(PASSWORD),
+                "echo": secrets,
+            }))
         })
     }
 
@@ -947,6 +970,73 @@ async fn a_manifest_with_a_secret_fails_its_resource() {
         panic!("{outcomes:?}");
     };
     assert!(error.contains("location `elsewhere`"), "{error}");
+}
+
+/// Runtime status reads the workload with the secret outputs its
+/// dependencies have now, observed without storing them, and redacts them
+/// from what the driver reports.
+#[tokio::test]
+async fn runtime_status_uses_current_secret_outputs() {
+    let f = Fixture::new().await;
+    let defs = f.define(plain_pg(), "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    let planner = Planner::new(
+        f.store.clone(),
+        Arc::new(f.executor(allow())),
+        Limits::default(),
+    );
+    let runtime = planner.runtime(ORG, "shop", "development").await.unwrap();
+    assert_eq!(runtime.len(), 1, "{runtime:?}");
+    assert_eq!(runtime[0].descriptor, WORKLOAD);
+    let status = runtime[0].status.as_ref().unwrap();
+    assert_eq!(status["fresh"], true, "{status}");
+    assert_eq!(status["stored"], false, "{status}");
+    let echo = status["echo"].as_str().unwrap();
+    assert!(!echo.contains(FRESH) && !echo.contains(TOKEN), "{echo}");
+    // Nothing was stored: the database keeps the password it provisioned.
+    let db = f.active(DB).await;
+    let password = &db.secret_outputs["password"];
+    assert_eq!(f.secrets.read(password).await.unwrap().expose(), PASSWORD);
+
+    // When the dependency cannot be observed, the stored outputs are used.
+    *f.driver.get_fails.lock().unwrap() = true;
+    let runtime = planner.runtime(ORG, "shop", "development").await.unwrap();
+    let status = runtime[0].status.as_ref().unwrap();
+    assert_eq!(status["stored"], true, "{status}");
+}
+
+/// A dependency whose definition no longer matches is not observed with
+/// the definition's secrets: the stored outputs are used instead.
+#[tokio::test]
+async fn runtime_status_observes_only_dependencies_whose_definition_matches() {
+    let f = Fixture::new().await;
+    let pg = def(
+        "pg",
+        "postgres",
+        "test/fake",
+        json!({"secret_refs": {"master": {"store": "openporch", "ref": "defs/pg/master"}}}),
+    );
+    let defs = f.define(pg, "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    sqlx::query("UPDATE criteria SET app_id = 'billing' WHERE definition_id = 'pg'")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let gets = f.driver.gets.lock().unwrap().len();
+    let planner = Planner::new(
+        f.store.clone(),
+        Arc::new(f.executor(allow())),
+        Limits::default(),
+    );
+    let runtime = planner.runtime(ORG, "shop", "development").await.unwrap();
+    let status = runtime[0].status.as_ref().unwrap();
+    assert_eq!(status["stored"], true, "{status}");
+    assert_eq!(status["fresh"], false, "{status}");
+    assert_eq!(f.driver.gets.lock().unwrap().len(), gets, "observed anyway");
 }
 
 #[tokio::test]

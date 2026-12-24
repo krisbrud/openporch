@@ -18,7 +18,7 @@ use openporch_drivers::{DriverInfo, DriverRegistry};
 use openporch_engine::executor::registered_driver_info;
 use openporch_engine::planner::{
     Deployment, DestructiveAction, Executor, PermitCheck, PermitRequest, PinError, Planner,
-    RecoverError, Recovered,
+    RecoverError, Recovered, WorkloadRuntime,
 };
 use openporch_engine::preview::DriverFacts;
 use openporch_store::{
@@ -76,6 +76,10 @@ pub const PIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// What recovering a resource returns.
 pub type RecoverFuture = Pin<Box<dyn Future<Output = Result<Recovered, RecoverError>> + Send>>;
 
+/// What reading an environment's runtime status returns: each provisioned
+/// workload's status, or why it could not be read.
+pub type RuntimeFuture = Pin<Box<dyn Future<Output = Result<Vec<WorkloadRuntime>, String>> + Send>>;
+
 /// Runs accepted deployments to completion.
 pub trait Runner: Send + Sync + std::fmt::Debug {
     /// Runs `job` and finishes its deployment.
@@ -117,6 +121,15 @@ pub trait Runner: Send + Sync + std::fmt::Debug {
             Err(RecoverError::Observation(
                 "resources cannot be observed until the server runs with an executor".into(),
             ))
+        })
+    }
+
+    /// Reads how `app/env`'s workloads run now. A runner without an executor
+    /// cannot.
+    fn runtime(&self, org: String, app: String, env: String) -> RuntimeFuture {
+        let _ = (org, app, env);
+        Box::pin(async {
+            Err("runtime status cannot be read until the server runs with an executor".into())
         })
     }
 }
@@ -207,6 +220,16 @@ impl<E: Executor> Runner for PlannerRunner<E> {
             planner
                 .recover(&r.audit.org, &r.app, &r.env, &r.descriptor, r.audit.clone())
                 .await
+        })
+    }
+
+    fn runtime(&self, org: String, app: String, env: String) -> RuntimeFuture {
+        let planner = self.0.clone();
+        Box::pin(async move {
+            planner
+                .runtime(&org, &app, &env)
+                .await
+                .map_err(|e| format!("the environment's resources could not be read: {e}"))
         })
     }
 }
@@ -411,6 +434,11 @@ impl Runners {
     /// Recovers a resource with the current runner.
     pub fn recover(&self, recovery: Recovery) -> RecoverFuture {
         self.current().recover(recovery)
+    }
+
+    /// Reads `app/env`'s runtime status with the current runner.
+    pub fn runtime(&self, org: String, app: String, env: String) -> RuntimeFuture {
+        self.current().runtime(org, app, env)
     }
 
     /// The running deployments, as `app/env/id`.

@@ -174,6 +174,18 @@ Two cases need a person:
 | `host` | With a Service: `<workload>.<namespace>.svc.cluster.local` |
 | `url` | With a Service that has a TCP port: `http://<host>:<first TCP port>` |
 
+## Runtime status
+
+[`GET .../envs/{env}/runtime`](../api.md#active-resources) reads each workload
+live from the cluster, with the inventory its cookie keeps: for a Deployment,
+its desired `replicas` and its `updated`, `ready` and `available` ones, and
+each pod's `phase`, readiness, restarts and, when it is not ready, why; for a
+CronJob, its `schedule`, whether it is `suspended`, its `last_schedule` and
+`last_successful` times, how many Jobs are `active`, and its five most recent
+Jobs with their `outcome`. Before reading, the cluster resource is observed
+for a current token, so an EKS token that expired since the deployment is
+replaced for the read; nothing is stored.
+
 ## Removal
 
 Removing the workload deletes the objects in its inventory, each only if it

@@ -2394,6 +2394,7 @@ Authorization: Bearer $ADMIN_TOKEN
 | POST | `/orgs/{org}/apps/{app}/envs/{env}/resources/{type}/{res_id}/detach` | administrator |
 | POST | `/orgs/{org}/apps/{app}/envs/{env}/resources/{type}/{res_id}/recover` | deploy to the environment |
 | POST | `/orgs/{org}/apps/{app}/envs/{env}/resources/{type}/{res_id}/resolve` | administrator |
+| GET | `/orgs/{org}/apps/{app}/envs/{env}/runtime` | app read |
 | GET | `/orgs/{org}/apps/{app}/envs/{env}/tombstones` | app read |
 | GET | `/orgs/{org}/resources/defs/{def}/resources` | org read all |
 
@@ -2474,6 +2475,21 @@ detach keeps it; without one the request fails with `409` `DPL-001`.
 
 `GET .../tombstones` lists what remains of the environment's deleted and
 detached resources, oldest first.
+
+`GET .../runtime` reads how the environment's provisioned workloads run now,
+live through their drivers, as `workloads`: each with its `id`, `descriptor`,
+`driver`, and either `status` or the `error` that kept it from being read. A
+workload on `openporch/kubernetes` reports, for a Deployment, `replicas`
+(desired), `updated`, `ready`, `available` and its `pods` with `phase`,
+`ready`, `restarts` and, for a pod that is not ready, a `message`; for a
+CronJob, `schedule`, `suspended`, `last_schedule`, `last_successful`, `active`
+and its five most recent `jobs` with their `outcome` (`succeeded`, `failed` or
+`running`). `found: false` means the workload's object is missing from the
+cluster. Drivers that run nothing to report, such as OpenTofu, give an
+`error`. Before reading, the server observes the resources whose secret outputs
+the workload uses, such as its cluster, so that a short-lived token, such as an
+EKS one, is current; nothing is changed or stored. Strings that match a secret
+the read used are redacted.
 
 ### Unknown outcomes
 
@@ -2602,6 +2618,17 @@ Authorization: Bearer $ADMIN_TOKEN
   ],
   "edges": ["…"]
 }
+```
+
+```http
+GET /orgs/acme/apps/blog/envs/development/runtime
+Authorization: Bearer $ADMIN_TOKEN
+```
+
+```http-response
+200 OK
+
+{"workloads": "…"}
 ```
 
 ```http
