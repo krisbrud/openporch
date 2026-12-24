@@ -245,7 +245,12 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     // for its value: a stand-in value that passes that check takes its
     // place, so the checks after it still run. When no stand-in passes, the
     // rest waits too.
+    // The Kubernetes fragment's placeholders were set aside above, so its
+    // checks do not stop the render checks of everything else.
     let mut spec = pruned;
+    if let Some(fragment) = spec.pointer_mut("/target/kubernetes") {
+        strip_placeholders(fragment);
+    }
     for n in 1..=MAX_STAND_INS {
         let e = match render_check(&spec) {
             Ok(()) => return Ok(()),
