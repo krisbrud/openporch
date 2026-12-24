@@ -12,8 +12,12 @@ use tokio::time::Instant;
 use super::deprovision::Recorded;
 use super::{Executor, JobContext, JobLog, Planner, ProvisionJob, RuntimeJob, SecretSource};
 
-/// How long reading one workload's status may take.
+/// How long reading the status of all of an environment's workloads may
+/// take.
 const RUNTIME_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How many workloads are read at once.
+const CONCURRENT_READS: usize = 8;
 
 /// One workload's runtime status.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +46,12 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
         let active = self.store.active_resources(org, app, env).await?;
         let by_guresid: BTreeMap<&str, &ActiveResource> =
             active.iter().map(|r| (r.guresid.as_str(), r)).collect();
+        // Each workload is read concurrently, a few at a time, and all
+        // within one deadline, so an unreachable cluster cannot hold the
+        // request for long.
+        let deadline = Instant::now() + RUNTIME_TIMEOUT;
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENT_READS));
+        let mut reads = tokio::task::JoinSet::new();
         let mut out = Vec::new();
         for r in &active {
             let workload =
@@ -51,39 +61,51 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
             if !workload || !provisioned || r.cleanup_pending {
                 continue;
             }
-            let status = match job(org, app, env, &record.env_type, r) {
-                Err(e) => Err(e),
-                Ok(job) => {
-                    // The resources whose secret outputs it uses, such as
-                    // its cluster, are observed for current ones.
-                    let mut sources = Vec::new();
-                    for (_, source) in &job.inputs.sources {
-                        if let SecretSource::Output { guresid } = source
-                            && let Some(s) = by_guresid.get(guresid.as_str())
-                            && !sources.iter().any(|j: &ProvisionJob| j.guresid == *guresid)
-                            && let Ok(j) = self::job(org, app, env, &record.env_type, s)
-                        {
-                            sources.push(j);
-                        }
-                    }
-                    match tokio::time::timeout(
-                        RUNTIME_TIMEOUT,
-                        self.executor.runtime(RuntimeJob { job, sources }),
-                    )
-                    .await
-                    {
-                        Ok(Ok(status)) => Ok(status),
-                        Ok(Err(e)) => Err(e.message().to_owned()),
-                        Err(_) => Err("reading the status took too long".into()),
-                    }
-                }
-            };
+            let n = out.len();
             out.push(WorkloadRuntime {
                 descriptor: r.descriptor.clone(),
                 driver: r.driver_type.clone(),
-                status,
+                status: Err("reading the status took too long".into()),
+            });
+            let mut job = match job(org, app, env, &record.env_type, r, deadline) {
+                Ok(job) => job,
+                Err(e) => {
+                    out[n].status = Err(e);
+                    continue;
+                }
+            };
+            if job.inputs.sources.is_empty() {
+                job.inputs.sources = crate::executor::inferred_sources(&job);
+            }
+            // The resources whose secret outputs it uses, such as its
+            // cluster, are observed for current ones.
+            let mut sources: Vec<ProvisionJob> = Vec::new();
+            for (_, source) in &job.inputs.sources {
+                if let SecretSource::Output { guresid } = source
+                    && let Some(s) = by_guresid.get(guresid.as_str())
+                    && !sources.iter().any(|j| j.guresid == *guresid)
+                    && let Ok(j) = self::job(org, app, env, &record.env_type, s, deadline)
+                {
+                    sources.push(j);
+                }
+            }
+            let executor = self.executor.clone();
+            let slots = slots.clone();
+            reads.spawn(async move {
+                let _slot = slots.acquire_owned().await;
+                let status = executor.runtime(RuntimeJob { job, sources }).await;
+                (n, status.map_err(|e| e.message().to_owned()))
             });
         }
+        let _ = tokio::time::timeout_at(deadline, async {
+            while let Some(done) = reads.join_next().await {
+                if let Ok((n, status)) = done {
+                    out[n].status = status;
+                }
+            }
+        })
+        .await;
+        reads.abort_all();
         Ok(out)
     }
 }
@@ -95,6 +117,7 @@ fn job(
     env: &str,
     env_type: &str,
     r: &ActiveResource,
+    deadline: Instant,
 ) -> Result<ProvisionJob, String> {
     let recorded = Recorded::of(r)?;
     let invalid = |what: &str| format!("the stored {what} ID is invalid");
@@ -126,7 +149,7 @@ fn job(
         pin: None,
         existing: true,
         output_schema: None,
-        deadline: Instant::now() + RUNTIME_TIMEOUT,
+        deadline,
         log: JobLog::discard(),
     })
 }

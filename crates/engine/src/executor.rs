@@ -893,6 +893,59 @@ where
         self.seal_cookie(job, cookie).ok()
     }
 
+    /// [`Executor::runtime`], with errors not yet redacted.
+    async fn read_runtime(
+        &self,
+        rj: RuntimeJob,
+        log: &mut RedactingLog,
+    ) -> Result<Value, ExecFailure> {
+        let job = rj.job;
+        // Secret outputs read anew from the resources that made them; one
+        // that cannot be observed leaves its stored outputs in use.
+        let mut outputs: BTreeMap<(String, String), SecretValue> = BTreeMap::new();
+        for source in &rj.sources {
+            match self.current_secrets(source, log).await {
+                Ok(secrets) => {
+                    for (key, value) in secrets {
+                        outputs.insert((source.guresid.to_string(), key), value);
+                    }
+                }
+                Err(e) => log.warn(&format!(
+                    "`{}` could not be observed, so its stored secret outputs are used: {}",
+                    source.descriptor,
+                    e.message()
+                )),
+            }
+        }
+        let sources = if job.inputs.sources.is_empty() {
+            inferred_sources(&job)
+        } else {
+            job.inputs.sources.clone()
+        };
+        let mut fresh = BTreeMap::new();
+        for (r, source) in &sources {
+            if let SecretSource::Output { guresid } = source
+                && let Some((_, key)) = r.reference.rsplit_once("/outputs/")
+                && let Some(value) = outputs.get(&(guresid.to_string(), key.to_owned()))
+            {
+                fresh.insert(r.clone(), value.clone());
+            }
+        }
+        let driver = self.driver(&job, log).await?;
+        let Call {
+            driver,
+            req,
+            timeout,
+            ..
+        } = self
+            .request_with(driver, &job, &sources, true, &fresh, log)
+            .await?;
+        let status = with_timeout(timeout, driver.status(&req))
+            .await
+            .map_err(|e| log.failure(driver_failure(e)))?;
+        Ok(redacted(status, log))
+    }
+
     /// The secret outputs `job`'s resource has now, observed without
     /// changing or storing anything, by output name.
     async fn current_secrets(
@@ -912,7 +965,7 @@ where
             timeout,
             ..
         } = self
-            .request_with(driver, job, &sources, false, &BTreeMap::new(), log)
+            .request_with(driver, job, &sources, true, &BTreeMap::new(), log)
             .await?;
         let observation = with_timeout(timeout, driver.get(&req))
             .await
@@ -1261,52 +1314,9 @@ where
     }
 
     async fn runtime(&self, rj: RuntimeJob) -> Result<Value, ExecFailure> {
-        let job = rj.job;
-        let mut log = job.log.redacting();
-        // Secret outputs read anew from the resources that made them; one
-        // that cannot be observed leaves its stored outputs in use.
-        let mut outputs: BTreeMap<(String, String), SecretValue> = BTreeMap::new();
-        for source in &rj.sources {
-            match self.current_secrets(source, &mut log).await {
-                Ok(secrets) => {
-                    for (key, value) in secrets {
-                        outputs.insert((source.guresid.to_string(), key), value);
-                    }
-                }
-                Err(e) => log.warn(&format!(
-                    "`{}` could not be observed, so its stored secret outputs are used: {}",
-                    source.descriptor,
-                    e.message()
-                )),
-            }
-        }
-        let sources = if job.inputs.sources.is_empty() {
-            inferred_sources(&job)
-        } else {
-            job.inputs.sources.clone()
-        };
-        let mut fresh = BTreeMap::new();
-        for (r, source) in &sources {
-            if let SecretSource::Output { guresid } = source
-                && let Some((_, key)) = r.reference.rsplit_once("/outputs/")
-                && let Some(value) = outputs.get(&(guresid.to_string(), key.to_owned()))
-            {
-                fresh.insert(r.clone(), value.clone());
-            }
-        }
-        let driver = self.driver(&job, &mut log).await?;
-        let Call {
-            driver,
-            req,
-            timeout,
-            ..
-        } = self
-            .request_with(driver, &job, &sources, false, &fresh, &mut log)
-            .await?;
-        let status = with_timeout(timeout, driver.status(&req))
-            .await
-            .map_err(|e| log.failure(driver_failure(e)))?;
-        Ok(redacted(status, &log))
+        let mut log = rj.job.log.redacting();
+        let read = self.read_runtime(rj, &mut log).await;
+        read.map_err(|f| log.failure(f))
     }
 
     async fn check_pin(&self, job: ProvisionJob) -> Result<(), ExecFailure> {
@@ -1575,7 +1585,7 @@ fn describe(actions: &[(Action, String)]) -> String {
 }
 
 /// The sources of a job recorded before they were tracked.
-fn inferred_sources(job: &ProvisionJob) -> Vec<(SecretRef, SecretSource)> {
+pub(crate) fn inferred_sources(job: &ProvisionJob) -> Vec<(SecretRef, SecretSource)> {
     let mut refs = BTreeSet::new();
     references(&job.inputs.secrets, &mut refs);
     references(&job.inputs.resource, &mut refs);
@@ -1708,8 +1718,6 @@ fn secret_text(v: &Value) -> String {
     }
 }
 
-/// Every text a secret output holds: the value as stored, and each string
-/// inside a structured one.
 /// `v` with every string redacted by `log`.
 fn redacted(v: Value, log: &RedactingLog) -> Value {
     match v {
@@ -1831,6 +1839,8 @@ fn decoded(s: &str) -> Option<String> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
+/// Every text a secret output holds: the value as stored, and each string
+/// inside a structured one.
 fn secret_texts(v: &Value, out: &mut Vec<String>) {
     out.push(secret_text(v));
     if matches!(v, Value::Array(_) | Value::Object(_)) {

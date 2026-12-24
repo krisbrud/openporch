@@ -1007,6 +1007,38 @@ async fn runtime_status_uses_current_secret_outputs() {
     assert_eq!(status["stored"], true, "{status}");
 }
 
+/// A dependency whose definition no longer matches is not observed with
+/// the definition's secrets: the stored outputs are used instead.
+#[tokio::test]
+async fn runtime_status_observes_only_dependencies_whose_definition_matches() {
+    let f = Fixture::new().await;
+    let pg = def(
+        "pg",
+        "postgres",
+        "test/fake",
+        json!({"secret_refs": {"master": {"store": "openporch", "ref": "defs/pg/master"}}}),
+    );
+    let defs = f.define(pg, "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    *f.driver.observed_password.lock().unwrap() = Some(FRESH.into());
+    sqlx::query("UPDATE criteria SET app_id = 'billing' WHERE definition_id = 'pg'")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let gets = f.driver.gets.lock().unwrap().len();
+    let planner = Planner::new(
+        f.store.clone(),
+        Arc::new(f.executor(allow())),
+        Limits::default(),
+    );
+    let runtime = planner.runtime(ORG, "shop", "development").await.unwrap();
+    let status = runtime[0].status.as_ref().unwrap();
+    assert_eq!(status["stored"], true, "{status}");
+    assert_eq!(status["fresh"], false, "{status}");
+    assert_eq!(f.driver.gets.lock().unwrap().len(), gets, "observed anyway");
+}
+
 #[tokio::test]
 async fn a_secret_in_a_composite_string_is_rendered_only_for_the_driver() {
     let f = Fixture::new().await;

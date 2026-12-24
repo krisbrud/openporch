@@ -1,11 +1,12 @@
 //! A workload's runtime status, read live from the cluster: a Deployment's
 //! replicas and pods, or a CronJob's schedule and recent Jobs.
 
-use serde_json::{Value, json};
-
-use super::{Inputs, KubernetesWorkload, answer, invalid, pod_status, pods_path, read_cookie};
+use super::{
+    Inputs, KubernetesWorkload, answer, encode, invalid, pod_status, pods_path, read_cookie,
+};
 use crate::k8s::client::KubeClient;
 use crate::{DriverError, DriverRequest};
+use serde_json::{Value, json};
 
 /// How many of a CronJob's Jobs the status lists, newest first.
 const RECENT_JOBS: usize = 5;
@@ -60,8 +61,22 @@ impl KubernetesWorkload {
             }
             Ok(deployment_status(ns, &object, &pods.body))
         } else {
+            // The Jobs carry the labels of the CronJob's template; their
+            // owner reference picks the CronJob's own among them.
+            let selector = object["spec"]["jobTemplate"]["metadata"]["labels"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
             let jobs = client
-                .get(&format!("/apis/batch/v1/namespaces/{ns}/jobs"))
+                .get(&format!(
+                    "/apis/batch/v1/namespaces/{ns}/jobs?labelSelector={}",
+                    encode(&selector)
+                ))
                 .await?;
             if jobs.status != 200 {
                 return Err(answer(&client, "listing the workload's Jobs", &jobs));
@@ -155,6 +170,8 @@ pub(super) fn cron_job_status(namespace: &str, c: &Value, jobs: &Value) -> Value
                     .flatten()
                     .any(|c| c["type"] == t && c["status"] == "True")
             };
+            // A Job neither complete nor failed, suspended ones included,
+            // counts as running.
             let outcome = if condition("Complete") {
                 "succeeded"
             } else if condition("Failed") {
