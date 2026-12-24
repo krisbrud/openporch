@@ -83,8 +83,9 @@ impl fmt::Debug for PodPatch {
     }
 }
 
-/// What to render.
-#[derive(Debug, Clone, Copy)]
+/// What to render. `spec` holds secret values, so `Debug` shows only
+/// where the objects go.
+#[derive(Clone, Copy)]
 pub struct Input<'a> {
     /// The application ID.
     pub app: &'a str,
@@ -106,6 +107,19 @@ pub struct Input<'a> {
     pub secret_paths: &'a [Vec<String>],
     /// Fragments from resources to merge into the pod template.
     pub patches: &'a [PodPatch],
+}
+
+impl fmt::Debug for Input<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Input")
+            .field("app", &self.app)
+            .field("env", &self.env)
+            .field("workload", &self.workload)
+            .field("namespace", &self.namespace)
+            .field("deployment", &self.deployment)
+            .field("patches", &self.patches)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The rendered objects, in the order they are applied.
@@ -575,6 +589,12 @@ fn container(
                 "variable `{var}` of container `{cname}` is not a valid environment variable name"
             ));
         }
+        if var.starts_with(POD_REF_PREFIX) {
+            return err(format!(
+                "variable `{var}` of container `{cname}` uses the prefix `{POD_REF_PREFIX}`, \
+                 which openporch reserves for `${{pod.*}}` references"
+            ));
+        }
         if is_secret(&path(&["variables", var])) {
             let key = data_key(cname, "env", var, data.secret.len());
             data.secret.insert(key.clone(), value.clone().into());
@@ -730,6 +750,10 @@ fn probe(cname: &str, key: &str, p: &Probe) -> Result<Value, RenderError> {
     }
 }
 
+/// The prefix of the variables that carry `${pod.*}` references inside
+/// longer values.
+const POD_REF_PREFIX: &str = "OPENPORCH_POD_";
+
 /// Field references a container's values use, each through a variable
 /// Kubernetes expands as `$(NAME)`.
 #[derive(Default)]
@@ -739,7 +763,7 @@ struct PodRefs {
 
 impl PodRefs {
     fn var(i: usize) -> String {
-        format!("OPENPORCH_POD_{i}")
+        format!("{POD_REF_PREFIX}{i}")
     }
 
     /// `value` with each `${pod.<path>}` replaced by `$(OPENPORCH_POD_<n>)`

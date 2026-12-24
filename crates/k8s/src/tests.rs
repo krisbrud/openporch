@@ -139,6 +139,10 @@ fn rendering_refuses_what_kubernetes_cannot_hold() {
             "not a valid environment variable name",
         ),
         (
+            json!({"containers": {"main": {"image": "nginx", "variables": {"OPENPORCH_POD_0": "x"}}}}),
+            "reserves for `${pod.*}` references",
+        ),
+        (
             json!({"containers": {"main": {"image": "nginx", "variables": {"IP": "${pod.spec.containers}"}}}}),
             "not a pod field",
         ),
@@ -204,7 +208,13 @@ fn secrets_stay_out_of_arguments_errors_and_debug() {
         "variables".into(),
         "P".into(),
     ]];
-    let r = render(&input(&spec, &paths)).unwrap();
+    let i = input(&spec, &paths);
+    let debug = format!("{i:?}");
+    assert!(
+        !debug.contains("hunter2") && debug.contains("web"),
+        "{debug}"
+    );
+    let r = render(&i).unwrap();
     assert_eq!(r.objects[0]["kind"], "Secret");
     assert_eq!(r.objects[0]["stringData"]["main.env.P"], "hunter2");
     let deployment = r.objects[1].to_string();
