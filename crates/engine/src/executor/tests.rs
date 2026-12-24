@@ -84,6 +84,8 @@ struct FakeDriver {
     /// cookie, as an HTTP driver's 409 does.
     conflict: Mutex<bool>,
     gets: Mutex<Vec<DriverRequest>>,
+    /// The manifests `put` returns for resources other than workloads.
+    manifests: Mutex<Vec<openporch_drivers::Manifest>>,
 }
 
 impl FakeDriver {
@@ -118,6 +120,7 @@ impl FakeDriver {
             pin_checks: Mutex::new(Vec::new()),
             conflict: Mutex::new(false),
             gets: Mutex::new(Vec::new()),
+            manifests: Mutex::new(Vec::new()),
         })
     }
 
@@ -216,6 +219,11 @@ impl Driver for FakeDriver {
         self.puts.lock().unwrap().push(req.clone());
         let fail = self.fail.lock().unwrap().clone();
         let conflict = self.conflict(req);
+        let manifests = if req.resource_type == "workload" {
+            Vec::new()
+        } else {
+            self.manifests.lock().unwrap().clone()
+        };
         Box::pin(async move {
             if let Some(conflict) = conflict {
                 return Err(conflict);
@@ -230,7 +238,10 @@ impl Driver for FakeDriver {
                 });
             }
             Ok(PutOutcome::Ready {
-                outputs: Self::outputs(req),
+                outputs: DriverOutputs {
+                    manifests,
+                    ..Self::outputs(req)
+                },
                 cookie: Some(Self::next_cookie(req)?),
             })
         })
@@ -819,6 +830,112 @@ async fn a_secret_output_is_stored_and_returned_as_a_reference() {
     for plaintext in [PASSWORD, TOKEN] {
         assert!(!recorded.contains(plaintext), "{plaintext}: {recorded}");
     }
+}
+
+fn manifest(location: &str, data: Value) -> openporch_drivers::Manifest {
+    openporch_drivers::Manifest {
+        location: location.into(),
+        data,
+    }
+}
+
+/// Manifests a resource returns reach the workloads that depend on it,
+/// naming the resource, and are recorded with the workload's inputs.
+#[tokio::test]
+async fn a_workload_receives_its_dependencies_manifests() {
+    let f = Fixture::new().await;
+    *f.driver.manifests.lock().unwrap() = vec![
+        manifest(
+            "namespace",
+            json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "db"}}),
+        ),
+        manifest("pod", json!({"serviceAccountName": "db"})),
+    ];
+    let defs = f.define(plain_pg(), "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    all_provisioned(&outcomes);
+    let db = f.active(DB).await;
+    let puts = f.driver.puts();
+    let db_put = puts.iter().find(|r| r.resource_type == "postgres").unwrap();
+    assert!(db_put.manifests.is_empty());
+    let workload = puts.iter().find(|r| r.resource_type == "workload").unwrap();
+    let got: Vec<(&str, &str)> = workload
+        .manifests
+        .iter()
+        .map(|m| (m.source.as_str(), m.location.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (db.guresid.as_str(), "namespace"),
+            (db.guresid.as_str(), "pod")
+        ]
+    );
+    let recorded = f.active(WORKLOAD).await;
+    assert_eq!(
+        recorded.inputs["manifests"][1]["data"]["serviceAccountName"], "db",
+        "{}",
+        recorded.inputs
+    );
+}
+
+/// Manifests are kept like plain outputs, so one that is a Secret or holds
+/// a secret value fails the resource without the value in the error.
+#[tokio::test]
+async fn a_manifest_with_a_secret_fails_its_resource() {
+    for (data, expected) in [
+        (
+            json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "db"}}),
+            "is a `Secret`",
+        ),
+        (
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "db"},
+                "data": {"url": format!("postgres://shop:{PASSWORD}@db")}}),
+            "holds a secret value",
+        ),
+        (
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "db"},
+                "data": {MASTER: "x"}}),
+            "holds a secret value",
+        ),
+        (
+            json!({"kind": "ConfigMap"}),
+            "needs an `apiVersion` and a `kind`",
+        ),
+    ] {
+        let f = Fixture::new().await;
+        *f.driver.manifests.lock().unwrap() = vec![manifest("namespace", data)];
+        let defs = f
+            .define(
+                def(
+                    "pg",
+                    "postgres",
+                    "test/fake",
+                    json!({"secret_refs": {"master": {"store": "openporch", "ref": "defs/pg/master"}}}),
+                ),
+                "test/fake",
+            )
+            .await;
+        let (deployment, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+        // The driver may have changed something, so the outcome is unknown.
+        let Outcome::Unknown(error) = &outcomes[&Descriptor::parse(DB).unwrap()] else {
+            panic!("{outcomes:?}");
+        };
+        assert!(error.contains(expected), "{expected}: {error}");
+        let recorded = f.recorded(&deployment).await;
+        for plaintext in [PASSWORD, MASTER] {
+            assert!(!error.contains(plaintext), "{error}");
+            assert!(!recorded.contains(plaintext), "{plaintext}: {recorded}");
+        }
+    }
+    let f = Fixture::new().await;
+    *f.driver.manifests.lock().unwrap() = vec![manifest("elsewhere", json!({}))];
+    let defs = f.define(plain_pg(), "test/fake").await;
+    let (_, outcomes) = f.deploy(&defs, Arc::new(NoPermits)).await;
+    let Outcome::Unknown(error) = &outcomes[&Descriptor::parse(DB).unwrap()] else {
+        panic!("{outcomes:?}");
+    };
+    assert!(error.contains("location `elsewhere`"), "{error}");
 }
 
 #[tokio::test]
@@ -1540,6 +1657,7 @@ fn provision_job_empty() -> ProvisionJob {
             secret_refs: Resolved::Value(json!({})),
             resource: Resolved::Value(json!({})),
             sources: Vec::new(),
+            manifests: Vec::new(),
         },
         input_fingerprint: String::new(),
         cookie: None,

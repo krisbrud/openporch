@@ -4,7 +4,7 @@ use openporch_core::ids::Guresid;
 use serde_json::{Map, Value, json};
 
 use super::*;
-use crate::{DriverContext, LogSink, Operation, SecretMap};
+use crate::{DriverContext, LogSink, Operation, ResourceManifest, SecretMap};
 
 fn object(v: Value) -> Map<String, Value> {
     match v {
@@ -64,6 +64,7 @@ fn request(id: &str, spec: Value, values: Value, secrets: Value) -> DriverReques
         permit: None,
         pin: None,
         log: LogSink::default(),
+        manifests: Vec::new(),
     }
 }
 
@@ -1121,4 +1122,295 @@ async fn a_misplaced_secret_is_refused_without_its_value() {
         assert!(!m.contains("hunter2"), "{m}");
         assert!(m.contains("resolves from a secret"), "{m}");
     }
+}
+
+fn manifest(location: &str, data: Value) -> ResourceManifest {
+    ResourceManifest {
+        source: "fedcba9876543210fedcba9876543210".into(),
+        location: location.into(),
+        data,
+    }
+}
+
+fn service_account(name: &str) -> Vec<ResourceManifest> {
+    vec![
+        manifest(
+            "namespace",
+            json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": name}}),
+        ),
+        manifest("pod", json!({"serviceAccountName": name})),
+    ]
+}
+
+#[tokio::test]
+async fn manifests_from_resources_are_planned_and_merged_into_the_pod() {
+    let driver = KubernetesWorkload::new();
+    let mut req = offline(web());
+    req.manifests = service_account("runner");
+    let (actions, _) = names(&driver.plan(&req).await.unwrap());
+    assert!(
+        actions.contains(&"Create shop-dev/ServiceAccount/runner".to_owned()),
+        "{actions:?}"
+    );
+    let (rendered, _, _) = KubernetesWorkload::render(&req, "shop-dev", b"k").unwrap();
+    let d = rendered
+        .objects
+        .iter()
+        .find(|o| o["kind"] == "Deployment")
+        .unwrap();
+    assert_eq!(
+        d["spec"]["template"]["spec"]["serviceAccountName"], "runner",
+        "{d}"
+    );
+
+    // Once applied, a later plan updates it, and one without it releases
+    // it, which may delete it, so it needs a permit.
+    let mut inv = inventory("shop-dev", &[("Deployment", "web")]);
+    inv.shared.push(shared::Shared {
+        api_version: "v1".into(),
+        kind: "ServiceAccount".into(),
+        name: "runner".into(),
+        namespaced: true,
+        uid: "sa-uid".into(),
+        source: "fedcba9876543210fedcba9876543210".into(),
+    });
+    let again = with_cookie(req.clone(), &inv);
+    let (actions, _) = names(&driver.plan(&again).await.unwrap());
+    assert!(
+        actions.contains(&"Update shop-dev/ServiceAccount/runner".to_owned()),
+        "{actions:?}"
+    );
+    let mut without = again.clone();
+    without.manifests.clear();
+    let (actions, _) = names(&driver.plan(&without).await.unwrap());
+    assert!(
+        actions.contains(&"Delete shop-dev/ServiceAccount/runner".to_owned()),
+        "{actions:?}"
+    );
+    let err = driver.put(&without).await.unwrap_err().to_string();
+    assert!(err.contains("needs a permit"), "{err}");
+}
+
+#[tokio::test]
+async fn manifests_from_resources_are_refused_before_any_call() {
+    let driver = KubernetesWorkload::new();
+    let sa = json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "a"}});
+    let role = json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+        "metadata": {"name": "reader"}});
+    let cases = [
+        (
+            vec![manifest(
+                "namespace",
+                json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "x"}}),
+            )],
+            "is a Namespace",
+        ),
+        (
+            vec![manifest(
+                "namespace",
+                json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "x"}}),
+            )],
+            "is a Secret",
+        ),
+        (
+            vec![manifest("cluster", role.clone())],
+            "does not permit `rbac.authorization.k8s.io/v1/ClusterRole`",
+        ),
+        (
+            vec![manifest(
+                "namespace",
+                json!({"apiVersion": "v1", "kind": "ServiceAccount",
+                    "metadata": {"name": "a", "namespace": "kube-system"}}),
+            )],
+            "names namespace `kube-system`",
+        ),
+        (
+            vec![manifest(
+                "namespace",
+                json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"}}),
+            )],
+            "which the workload itself renders",
+        ),
+        (
+            vec![manifest("namespace", sa.clone()), manifest("namespace", sa)],
+            "another manifest",
+        ),
+        (
+            vec![manifest(
+                "namespace",
+                json!({"apiVersion": "v1", "kind": "ServiceAccount",
+                    "metadata": {"name": "../../x"}}),
+            )],
+            "needs a `metadata.name`",
+        ),
+    ];
+    for (manifests, expected) in cases {
+        let mut req = offline(web());
+        req.manifests = manifests;
+        let err = driver.plan(&req).await.unwrap_err().to_string();
+        assert!(err.contains(expected), "{expected}: {err}");
+        let err = driver.put(&req).await.unwrap_err().to_string();
+        assert!(err.contains(expected), "{expected}: {err}");
+    }
+    // The definition permits a cluster-scoped kind by name.
+    let mut req = request(
+        "web",
+        web(),
+        json!({"server": "https://127.0.0.1:1", "namespace": "shop-dev",
+            "cluster_kinds": ["rbac.authorization.k8s.io/v1/ClusterRole"]}),
+        json!({"token": "t0ken"}),
+    );
+    req.manifests = vec![manifest("cluster", role)];
+    let (actions, _) = names(&driver.plan(&req).await.unwrap());
+    assert!(
+        actions.contains(&"Create ClusterRole/reader".to_owned()),
+        "{actions:?}"
+    );
+    assert!(
+        check_definition(
+            &object(json!({"server": "https://k", "namespace": "a", "cluster_kinds": "all"})),
+            &Map::new()
+        )
+        .unwrap_err()
+        .contains("`cluster_kinds` must be a list")
+    );
+}
+
+async fn get(c: &Cluster, path: &str) -> (u16, Value) {
+    let res = c.client.get(path).await.unwrap();
+    (res.status, res.body)
+}
+
+fn consumer_marks(object: &Value) -> usize {
+    object["metadata"]["annotations"]
+        .as_object()
+        .map_or(0, |a| {
+            a.keys()
+                .filter(|k| k.starts_with("consumers.openporch.dev/"))
+                .count()
+        })
+}
+
+#[tokio::test]
+#[ignore = "needs a Kubernetes cluster; run with `just test-k8s`"]
+async fn real_shared_service_account() {
+    let ns = unique("porch-shared");
+    let c = cluster(&ns);
+    let driver = KubernetesWorkload::new();
+    let role = unique("porch-reader");
+    let mut values = c.values.clone();
+    values["cluster_kinds"] = json!(["ClusterRole"]);
+    let mut spec = web();
+    if c.pods {
+        spec["deploy"] = json!({"status": "available", "timeout": "120s"});
+    }
+    let mut manifests = service_account("runner");
+    manifests.push(manifest(
+        "cluster",
+        json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+            "metadata": {"name": role},
+            "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]}),
+    ));
+    let mut a = request("web", spec.clone(), values.clone(), c.secrets.clone());
+    a.manifests = manifests.clone();
+    let mut b = request("worker", spec.clone(), values.clone(), c.secrets.clone());
+    b.guresid = Guresid::new("11111111111111111111111111111111").unwrap();
+    b.values.insert("adopt_namespace".into(), true.into());
+    b.manifests = manifests;
+
+    // The first workload creates the ServiceAccount, and its pods use it.
+    deploy(&driver, &mut a).await.unwrap();
+    let sa_path = format!("/api/v1/namespaces/{ns}/serviceaccounts/runner");
+    let role_path = format!("/apis/rbac.authorization.k8s.io/v1/clusterroles/{role}");
+    let (st, sa) = get(&c, &sa_path).await;
+    assert_eq!(st, 200, "{sa}");
+    assert_eq!(sa["metadata"]["labels"][MANAGED_BY], "openporch");
+    assert_eq!(consumer_marks(&sa), 1, "{sa}");
+    let (_, d) = get(
+        &c,
+        &format!("/apis/apps/v1/namespaces/{ns}/deployments/web"),
+    )
+    .await;
+    assert_eq!(
+        d["spec"]["template"]["spec"]["serviceAccountName"],
+        "runner"
+    );
+    let (st, cr) = get(&c, &role_path).await;
+    assert_eq!(st, 200, "{cr}");
+
+    // The second uses the same object, and applying again changes nothing.
+    deploy(&driver, &mut b).await.unwrap();
+    let (_, sa2) = get(&c, &sa_path).await;
+    assert_eq!(sa2["metadata"]["uid"], sa["metadata"]["uid"]);
+    assert_eq!(consumer_marks(&sa2), 2, "{sa2}");
+    deploy(&driver, &mut a).await.unwrap();
+    let (_, sa3) = get(&c, &sa_path).await;
+    assert_eq!(consumer_marks(&sa3), 2, "{sa3}");
+
+    // Removing one workload keeps what the other still uses.
+    remove_keeping(&driver, &mut a, &c, &ns).await;
+    assert_eq!(
+        status(
+            &c,
+            &format!("/apis/apps/v1/namespaces/{ns}/deployments/web")
+        )
+        .await,
+        404
+    );
+    let (st, sa4) = get(&c, &sa_path).await;
+    assert_eq!(st, 200);
+    assert_eq!(consumer_marks(&sa4), 1, "{sa4}");
+    assert_eq!(status(&c, &role_path).await, 200);
+
+    // A redeploy of the other without the resource releases it, which
+    // deletes it once nothing uses it: a plan naming it needs a permit.
+    let mut without = b.clone();
+    without.manifests.clear();
+    let Plan::Actions { fingerprint, .. } = driver.plan(&without).await.unwrap() else {
+        panic!("no actions")
+    };
+    without.permit = Some(fingerprint);
+    deploy(&driver, &mut without).await.unwrap();
+    assert_eq!(status(&c, &sa_path).await, 404);
+    assert_eq!(status(&c, &role_path).await, 404);
+    let (_, d) = get(
+        &c,
+        &format!("/apis/apps/v1/namespaces/{ns}/deployments/worker"),
+    )
+    .await;
+    assert!(
+        d["spec"]["template"]["spec"]["serviceAccountName"].is_null(),
+        "{d}"
+    );
+
+    // An object of the same name that no resource of openporch's made is
+    // not taken over.
+    let foreign = json!({"apiVersion": "v1", "kind": "ServiceAccount",
+        "metadata": {"name": "runner", "namespace": ns}});
+    let res = c
+        .client
+        .create(
+            &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
+            &foreign,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, 201, "{}", res.body);
+    let mut again = without.clone();
+    again.manifests = service_account("runner");
+    again.permit = None;
+    let err = deploy(&driver, &mut again).await.unwrap_err().to_string();
+    assert!(err.contains("not as an object of resource"), "{err}");
+    let (_, f) = get(&c, &sa_path).await;
+    assert_eq!(consumer_marks(&f), 0, "{f}");
+
+    assert!(matches!(
+        driver.delete(&again).await.unwrap(),
+        DeleteOutcome::Deleted
+    ));
+    assert_eq!(status(&c, &sa_path).await, 200, "the foreign object stays");
+    c.client
+        .delete(&format!("/api/v1/namespaces/{ns}"), None)
+        .await
+        .unwrap();
 }

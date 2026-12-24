@@ -40,20 +40,30 @@ like in any other driver input.
 ### Manifests
 
 Each entry in the `manifests` map is a manifest. `location` is `namespace` for an
-object in the workload's namespace, `cluster` for a cluster-scoped object, or
-`container` or `volume` for a container or volume merged into the workload's pod
-template. `data` is the object itself. The entry's name only identifies the
-manifest within the map. Kubernetes deployment arrives in a later milestone; until
-then manifests are returned as outputs but not applied.
+object in the workload's namespace, `cluster` for a cluster-scoped object, or a
+fragment merged into the workload's pod template: `container` is merged into every
+container, `volume` is added to the pod's volumes, and `pod` is merged into the pod
+spec. `data` is the object or fragment. The entry's name only identifies the
+manifest within the map.
+
+Workloads that depend on the resource and run on the `openporch/kubernetes`
+driver apply its manifests (see [kubernetes.md](kubernetes.md#manifests-from-resources)).
+Other drivers ignore them. Manifests are kept like plain outputs, so a manifest
+may not be a `Secret` or hold a secret value anywhere: the resource fails, naming
+the manifest by its position. Return secrets as secret outputs instead.
 
 ```yaml
-deployment.yaml:
+service-account:
   location: namespace
   data:
-    apiVersion: apps/v1
-    kind: Deployment
+    apiVersion: v1
+    kind: ServiceAccount
     metadata:
       name: {{ resource.name }}
+use-it:
+  location: pod
+  data:
+    serviceAccountName: {{ resource.name }}
 ```
 
 ## Functions and filters

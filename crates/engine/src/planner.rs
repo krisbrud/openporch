@@ -21,8 +21,8 @@ use openporch_core::ids::{
 };
 use openporch_core::model::{ResourceDefinition, SecretRef};
 use openporch_core::placeholder::{
-    ContextKey, Dialect, Expr, Lookup, MapScope, Resolved, ResourceOutputs, Scope, SecretExpr,
-    SharedValue, Sink, resolve_value,
+    ContextKey, Dialect, Expr, Lookup, MapScope, Resolved, ResourceManifest, ResourceOutputs,
+    Scope, SecretExpr, SharedValue, Sink, resolve_value,
 };
 use openporch_store::secrets::Sealed;
 use openporch_store::{
@@ -299,6 +299,9 @@ pub struct JobInputs {
     /// belong to the definition.
     #[serde(default)]
     pub sources: Vec<(SecretRef, SecretSource)>,
+    /// For a workload, the manifests its dependencies returned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<ResourceManifest>,
 }
 
 /// What a successful provisioning returns: non-secret outputs and references.
@@ -321,6 +324,9 @@ pub struct ProvisionResult {
     pub external_ids: Vec<String>,
     /// The version of the code the driver ran, which a replay runs again.
     pub pin: Option<Value>,
+    /// The Kubernetes manifests the resource returned for the workloads
+    /// that depend on it, checked to carry no secret values.
+    pub manifests: Vec<ResourceManifest>,
 }
 
 /// Why provisioning failed. Messages are already redacted.
@@ -1153,6 +1159,7 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                     secret_refs,
                     resource: Resolved::Value(Value::Null),
                     sources: recording.into_sources(),
+                    manifests: Vec::new(),
                 },
                 input_fingerprint: String::new(),
                 cookie: None,
@@ -2098,6 +2105,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                         secrets: provisioned.secret_outputs.clone(),
                         guresid: Some(started.guresid.clone()),
                         account: account.clone(),
+                        manifests: provisioned.manifests.clone(),
                     };
                     let recorded = self
                         .checkpoint(
@@ -2259,6 +2267,11 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                 secret_refs,
                 resource,
                 sources: recording.into_sources(),
+                manifests: if node.descriptor.ty.as_str() == "workload" {
+                    workload_manifests(&self.dependencies)
+                } else {
+                    Vec::new()
+                },
             },
             input_fingerprint: fingerprint.to_owned(),
             cookie: None,
@@ -2455,6 +2468,27 @@ fn add_dependency_outputs(params: &mut Value, scope: &MapScope) {
         .map(|(key, outputs)| (key.clone(), output_placeholders(key, outputs)))
         .collect::<serde_json::Map<_, _>>();
     params.insert("dependencies".into(), dependencies.into());
+}
+
+/// The manifests a workload's dependencies returned, each naming the
+/// resource it came from.
+fn workload_manifests(
+    dependencies: &BTreeMap<Descriptor, ResourceOutputs>,
+) -> Vec<ResourceManifest> {
+    dependencies
+        .values()
+        .flat_map(|outputs| {
+            let source = outputs
+                .guresid
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            outputs.manifests.iter().map(move |m| ResourceManifest {
+                source: source.clone(),
+                ..m.clone()
+            })
+        })
+        .collect()
 }
 
 /// Gives each trigger of a workload spec that names one of its resources

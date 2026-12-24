@@ -24,6 +24,9 @@ use crate::{
     DriverOutputs, DriverRequest, Footprint, Observation, Plan, PutOutcome, Targets,
 };
 
+#[path = "workload_shared.rs"]
+mod shared;
+
 const ID: &str = openporch_core::catalog::KUBERNETES_DRIVER;
 
 /// The cookie format this driver writes.
@@ -74,6 +77,10 @@ struct Inventory {
     /// written before it was recorded.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     server: String,
+    /// Objects from resources' manifests that this workload uses, which it
+    /// shares with every other workload using the same resource.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shared: Vec<shared::Shared>,
 }
 
 impl Inventory {
@@ -154,6 +161,7 @@ impl KubernetesWorkload {
                                 "ca_data": {"type": "string"},
                                 "namespace": {"type": "string"},
                                 "adopt_namespace": {"type": "boolean"},
+                                "cluster_kinds": {"type": "array", "items": {"type": "string"}},
                                 "timeout": {}
                             },
                             "required": ["server", "namespace"]
@@ -193,6 +201,9 @@ struct Inputs {
     cluster: Option<String>,
     namespace: String,
     adopt_namespace: bool,
+    /// The cluster-scoped kinds, as `<apiVersion>/<kind>` or `<kind>`, that
+    /// resources may return manifests of: the administrator's policy.
+    cluster_kinds: Vec<String>,
 }
 
 impl Inputs {
@@ -228,6 +239,7 @@ impl Inputs {
             cluster: opt_str(&req.values, "cluster", "input")?.map(str::to_owned),
             namespace: namespace.to_owned(),
             adopt_namespace,
+            cluster_kinds: cluster_kinds(req.values.get("cluster_kinds"))?,
         })
     }
 }
@@ -236,15 +248,44 @@ fn check_values(values: &Map<String, Value>) -> Result<(), DriverError> {
     for key in values.keys() {
         if !matches!(
             key.as_str(),
-            "cluster" | "server" | "ca_data" | "namespace" | "adopt_namespace" | "timeout"
+            "cluster"
+                | "server"
+                | "ca_data"
+                | "namespace"
+                | "adopt_namespace"
+                | "cluster_kinds"
+                | "timeout"
         ) {
             return Err(invalid(format!(
                 "unknown `{ID}` input `{key}`; the inputs are `cluster`, `server`, `ca_data`, \
-                 `namespace`, `adopt_namespace` and `timeout`"
+                 `namespace`, `adopt_namespace`, `cluster_kinds` and `timeout`"
             )));
         }
     }
     Ok(())
+}
+
+/// `cluster_kinds`: a list of kinds.
+fn cluster_kinds(value: Option<&Value>) -> Result<Vec<String>, DriverError> {
+    let refuse = || {
+        invalid(
+            "`cluster_kinds` must be a list of kinds, each `<kind>` or `<apiVersion>/<kind>`, \
+             such as `rbac.authorization.k8s.io/v1/ClusterRole`",
+        )
+    };
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|i| {
+                i.as_str()
+                    .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
+                    .map(str::to_owned)
+                    .ok_or_else(refuse)
+            })
+            .collect(),
+        Some(_) => Err(refuse()),
+    }
 }
 
 /// Checks a definition's inputs without calling the cluster.
@@ -272,6 +313,7 @@ pub(crate) fn check_definition(
             "namespace" => value.as_str().is_some_and(dns_label),
             "cluster" | "ca_data" => value.is_null() || value.is_string(),
             "adopt_namespace" => value.is_null() || value.is_boolean(),
+            "cluster_kinds" => cluster_kinds(Some(value)).is_ok(),
             "timeout" => crate::run::call_timeout(values, None).is_ok(),
             _ => true,
         };
@@ -286,6 +328,10 @@ pub(crate) fn check_definition(
                      letters, digits and `-`, up to 63 characters"
                 ),
                 "adopt_namespace" => "`adopt_namespace` must be true or false".to_owned(),
+                "cluster_kinds" => cluster_kinds(Some(value))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default(),
                 "timeout" => match crate::run::call_timeout(values, None) {
                     Err(e) => e.to_string(),
                     Ok(_) => String::new(),
@@ -448,7 +494,17 @@ impl KubernetesWorkload {
     ) -> Result<(Rendered, Shape, Value), DriverError> {
         let (spec, secret_paths) = spec(req)?;
         let id = workload_id(req)?;
-        let patches: Vec<PodPatch> = Vec::new();
+        // Fragments resources returned for the pod template; objects are
+        // applied beside the workload's own.
+        let patches: Vec<PodPatch> = req
+            .manifests
+            .iter()
+            .filter(|m| matches!(m.location.as_str(), "container" | "volume" | "pod"))
+            .map(|m| PodPatch {
+                location: m.location.clone(),
+                data: m.data.clone(),
+            })
+            .collect();
         let rendered = openporch_k8s::render(&Input {
             app: &req.context.app,
             env: &req.context.env,
@@ -614,7 +670,8 @@ impl KubernetesWorkload {
         };
         let (rendered, shape, spec) = Self::render(req, &inputs.namespace, hash_key.as_bytes())?;
         let (wait, timeout) = readiness(&spec, &shape)?;
-        let planned = changes(&rendered, previous.as_ref(), &inputs.namespace);
+        let wanted = shared::wanted(req, &inputs, &rendered)?;
+        let planned = changes(&rendered, &wanted, previous.as_ref(), &inputs.namespace);
         let destructive: Vec<&str> = planned
             .actions
             .iter()
@@ -644,7 +701,11 @@ impl KubernetesWorkload {
                 namespace_owned,
                 ..p
             },
-            moved => Inventory {
+            mut moved => Inventory {
+                // Cluster-scoped objects stay where they are: the workload
+                // keeps using those it still wants, and releases the others
+                // below, never from the namespace it left.
+                shared: moved.as_mut().map(take_cluster_scoped).unwrap_or_default(),
                 namespace: inputs.namespace.clone(),
                 namespace_uid: namespace_uid.clone(),
                 namespace_owned,
@@ -676,6 +737,16 @@ impl KubernetesWorkload {
         // knows the namespace and what was applied.
         let keep =
             |e: DriverError, inventory: &Inventory| e.with_cookie(write_cookie(inventory).ok());
+        // Objects from resources go first, so that the pods find what they
+        // use, such as a ServiceAccount.
+        for w in &wanted {
+            if let Err(e) = self
+                .apply_shared(&client, req, &inputs.namespace, w, &mut inventory)
+                .await
+            {
+                return Err(keep(e, &inventory));
+            }
+        }
         for object in &rendered.objects {
             let mut object = object.clone();
             let kind = self
@@ -829,6 +900,19 @@ impl KubernetesWorkload {
             inventory
                 .objects
                 .retain(|o| !(o.kind == old.kind && o.name == old.name));
+        }
+        // Objects from resources the workload no longer uses.
+        let released: Vec<shared::Shared> = inventory
+            .shared
+            .iter()
+            .filter(|s| !wanted.iter().any(|w| w.entry.same(s)))
+            .cloned()
+            .collect();
+        for old in &released {
+            self.release_shared(&client, req, &inputs.namespace, old)
+                .await
+                .map_err(|e| e.with_cookie(write_cookie(&inventory).ok()))?;
+            inventory.shared.retain(|s| !s.same(old));
         }
         if let Some(moved) = inventory.moved_from.take()
             && let Err(e) = self.remove_inventory(&client, req, &moved).await
@@ -1189,6 +1273,10 @@ impl KubernetesWorkload {
             self.delete_object(client, &inventory.namespace, o, req)
                 .await?;
         }
+        for s in &inventory.shared {
+            self.release_shared(client, req, &inventory.namespace, s)
+                .await?;
+        }
         if inventory.namespace_owned && !inventory.namespace_uid.is_empty() {
             keep_namespace(req, inventory);
         }
@@ -1250,6 +1338,24 @@ impl KubernetesWorkload {
             ..Default::default()
         })
     }
+}
+
+/// Takes the cluster-scoped objects from resources out of `inventory` and
+/// the inventories it moved from.
+fn take_cluster_scoped(inventory: &mut Inventory) -> Vec<shared::Shared> {
+    let (cluster, namespaced) = std::mem::take(&mut inventory.shared)
+        .into_iter()
+        .partition(|s| !s.namespaced);
+    inventory.shared = namespaced;
+    let mut cluster: Vec<shared::Shared> = cluster;
+    if let Some(moved) = inventory.moved_from.as_mut() {
+        for s in take_cluster_scoped(moved) {
+            if !cluster.iter().any(|c| c.kind == s.kind && c.name == s.name) {
+                cluster.push(s);
+            }
+        }
+    }
+    cluster
 }
 
 /// The inventory entry for `object`, as the API server returned it.
@@ -1483,7 +1589,12 @@ struct Planned {
 /// inventory of the previous call. The fingerprint covers the actions and
 /// the inventory they were planned against, never object contents, which
 /// hold secret values.
-fn changes(rendered: &Rendered, previous: Option<&Inventory>, namespace: &str) -> Planned {
+fn changes(
+    rendered: &Rendered,
+    wanted: &[shared::Wanted],
+    previous: Option<&Inventory>,
+    namespace: &str,
+) -> Planned {
     let mut actions = Vec::new();
     let here = previous.filter(|p| p.namespace == namespace);
     if here.is_none() {
@@ -1500,6 +1611,17 @@ fn changes(rendered: &Rendered, previous: Option<&Inventory>, namespace: &str) -
             Action::Create
         };
         actions.push((action, format!("{namespace}/{kind}/{name}")));
+    }
+    for w in wanted {
+        let known = here.is_some_and(|p| p.shared.iter().any(|s| s.same(&w.entry)))
+            || (!w.entry.namespaced
+                && previous.is_some_and(|p| p.shared.iter().any(|s| s.same(&w.entry))));
+        let action = if known {
+            Action::Update
+        } else {
+            Action::Create
+        };
+        actions.push((action, w.entry.label(namespace)));
     }
     let mut left = Vec::new();
     let mut pending = previous;
@@ -1519,6 +1641,14 @@ fn changes(rendered: &Rendered, previous: Option<&Inventory>, namespace: &str) -
                     Action::Delete,
                     format!("{}/{}/{}", p.namespace, o.kind, o.name),
                 ));
+            }
+        }
+        // Released, and deleted unless another workload still uses it.
+        for s in &p.shared {
+            let stays = (p.namespace == namespace || !s.namespaced)
+                && wanted.iter().any(|w| w.entry.same(s));
+            if !stays {
+                actions.push((Action::Delete, s.label(&p.namespace)));
             }
         }
     }
@@ -1567,6 +1697,12 @@ fn outputs(inputs: &Inputs, rendered: &Rendered, inventory: &Inventory) -> Drive
                 .objects
                 .iter()
                 .map(|o| format!("{cluster}/{}/{}/{}", inventory.namespace, o.kind, o.name))
+                .chain(
+                    inventory
+                        .shared
+                        .iter()
+                        .map(|s| format!("{cluster}/{}", s.label(&inventory.namespace))),
+                )
                 .collect(),
             ..Default::default()
         }),
@@ -1610,7 +1746,13 @@ impl Driver for KubernetesWorkload {
             let inputs = Inputs::parse(req)?;
             let (rendered, shape, spec) = Self::render(req, &inputs.namespace, b"")?;
             readiness(&spec, &shape)?;
-            let planned = changes(&rendered, read_cookie(req)?.as_ref(), &inputs.namespace);
+            let wanted = shared::wanted(req, &inputs, &rendered)?;
+            let planned = changes(
+                &rendered,
+                &wanted,
+                read_cookie(req)?.as_ref(),
+                &inputs.namespace,
+            );
             Ok(Plan::Actions {
                 actions: planned.actions,
                 fingerprint: planned.fingerprint,

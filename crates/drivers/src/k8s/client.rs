@@ -290,6 +290,26 @@ impl KubeClient {
         self.send(req, path).await
     }
 
+    /// `DELETE path`, only if the object still has `uid` and has not changed
+    /// since `resource_version`.
+    pub async fn delete_if(
+        &self,
+        path: &str,
+        uid: &str,
+        resource_version: &str,
+    ) -> Result<KubeResponse, DriverError> {
+        let options = serde_json::json!({
+            "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background",
+            "preconditions": {"uid": uid, "resourceVersion": resource_version},
+        });
+        let req = self
+            .http
+            .delete(format!("{}{path}", self.server))
+            .header("content-type", "application/json")
+            .body(options.to_string());
+        self.send(req, path).await
+    }
+
     /// Sends `req` with the credentials and reads a JSON body.
     pub(crate) async fn send(
         &self,
