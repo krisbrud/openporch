@@ -1411,6 +1411,11 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                         .iter()
                         .filter_map(|d| done.get(d).map(|x| (d.clone(), x.outputs.clone())))
                         .collect(),
+                    manifests: if node.descriptor.ty.as_str() == "workload" {
+                        workload_manifests(&deployment.graph, node, &done)
+                    } else {
+                        Vec::new()
+                    },
                     deadline,
                     log: log.resource(&node.descriptor),
                 };
@@ -1968,6 +1973,8 @@ struct NodeRun<S, E> {
     deployment: Arc<Deployment>,
     scope: MapScope,
     dependencies: BTreeMap<Descriptor, ResourceOutputs>,
+    /// For a workload, the manifests the resources it depends on returned.
+    manifests: Vec<ResourceManifest>,
     deadline: Instant,
     log: JobLog,
 }
@@ -1994,7 +2001,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                     node.definition
                 ))
             })?;
-        let fingerprint = fingerprint(node, *version, def, &self.dependencies);
+        let fingerprint = fingerprint(node, *version, def, &self.dependencies, &self.manifests);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -2267,11 +2274,7 @@ impl<S: Store + 'static, E: Executor> NodeRun<S, E> {
                 secret_refs,
                 resource,
                 sources: recording.into_sources(),
-                manifests: if node.descriptor.ty.as_str() == "workload" {
-                    workload_manifests(&self.dependencies)
-                } else {
-                    Vec::new()
-                },
+                manifests: self.manifests.clone(),
             },
             input_fingerprint: fingerprint.to_owned(),
             cookie: None,
@@ -2470,23 +2473,41 @@ fn add_dependency_outputs(params: &mut Value, scope: &MapScope) {
     params.insert("dependencies".into(), dependencies.into());
 }
 
-/// The manifests a workload's dependencies returned, each naming the
-/// resource it came from.
+/// The manifests the resources `node` depends on returned, directly or
+/// through other resources, each naming the resource it came from. Resources
+/// it does not depend on, such as another workload's, give it none.
 fn workload_manifests(
-    dependencies: &BTreeMap<Descriptor, ResourceOutputs>,
+    graph: &openporch_core::graph::ResourceGraph,
+    node: &Node,
+    done: &BTreeMap<Descriptor, Done>,
 ) -> Vec<ResourceManifest> {
-    dependencies
-        .values()
-        .flat_map(|outputs| {
-            let source = outputs
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<&Descriptor> = node.depends_on.iter().collect();
+    while let Some(d) = pending.pop() {
+        if !seen.insert(d.clone()) {
+            continue;
+        }
+        if let Some(n) = graph.nodes.get(d) {
+            pending.extend(n.depends_on.iter());
+        }
+    }
+    seen.iter()
+        .filter_map(|d| done.get(d))
+        .flat_map(|finished| {
+            let source = finished
+                .outputs
                 .guresid
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            outputs.manifests.iter().map(move |m| ResourceManifest {
-                source: source.clone(),
-                ..m.clone()
-            })
+            finished
+                .outputs
+                .manifests
+                .iter()
+                .map(move |m| ResourceManifest {
+                    source: source.clone(),
+                    ..m.clone()
+                })
         })
         .collect()
 }
@@ -2567,14 +2588,19 @@ fn fingerprint(
     version: i64,
     def: &ResourceDefinition,
     dependencies: &BTreeMap<Descriptor, ResourceOutputs>,
+    manifests: &[ResourceManifest],
 ) -> String {
-    let doc = json!({
+    let mut doc = json!({
         "descriptor": node.descriptor,
         "definition": def,
         "definition_version": version,
         "params": node.params,
         "dependencies": dependencies,
     });
+    // Only when there are any, so other resources' digests stay the same.
+    if !manifests.is_empty() {
+        doc["manifests"] = json!(manifests);
+    }
     let digest = Sha256::digest(to_canonical_string(&doc).as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -5,6 +5,7 @@
 
 use std::sync::Mutex;
 
+use base64::Engine as _;
 use openporch_core::catalog::{ClassRegistry, builtin_types};
 use openporch_core::graph::{GraphInput, build_graph};
 use openporch_core::ids::{Descriptor, Guresid};
@@ -901,6 +902,16 @@ async fn a_manifest_with_a_secret_fails_its_resource() {
         (
             json!({"kind": "ConfigMap"}),
             "needs an `apiVersion` and a `kind`",
+        ),
+        (
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "db"},
+                "binaryData": {"pw": base64::engine::general_purpose::STANDARD.encode(PASSWORD)}}),
+            "holds a secret value",
+        ),
+        (
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "db", "labels": "x"}}),
+            "`metadata.labels` must be a map",
         ),
     ] {
         let f = Fixture::new().await;

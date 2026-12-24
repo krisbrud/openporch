@@ -1647,6 +1647,12 @@ fn check_manifests(
                 {
                     return Err(format!("manifest {n} needs a `metadata.name`"));
                 }
+                for field in ["labels", "annotations"] {
+                    let v = &m.data["metadata"][field];
+                    if !(v.is_null() || v.is_object()) {
+                        return Err(format!("manifest {n}: `metadata.{field}` must be a map"));
+                    }
+                }
                 if field("kind") == Some("Secret") {
                     return Err(format!(
                         "manifest {n} is a `Secret`; manifests are kept like plain outputs, so \
@@ -1674,9 +1680,11 @@ fn check_manifests(
         .collect()
 }
 
-/// Whether any key or string in `v` holds a secret `log` knows.
+/// Whether any key or string in `v` holds a secret `log` knows, as written
+/// or base64-encoded, as Kubernetes data usually is. A best effort: other
+/// encodings of a secret are not recognised.
 fn holds_secret(v: &Value, log: &RedactingLog) -> bool {
-    let secret = |s: &str| log.redact(s) != s;
+    let secret = |s: &str| log.redact(s) != s || decoded(s).is_some_and(|d| log.redact(&d) != d);
     match v {
         Value::String(s) => secret(s),
         Value::Array(items) => items.iter().any(|i| holds_secret(i, log)),
@@ -1685,6 +1693,21 @@ fn holds_secret(v: &Value, log: &RedactingLog) -> bool {
             .any(|(k, f)| secret(k) || holds_secret(f, log)),
         _ => false,
     }
+}
+
+/// `s` decoded as standard or URL-safe base64, with or without padding,
+/// when it is that and decodes to text.
+fn decoded(s: &str) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let s = s.trim();
+    if s.len() < 4 {
+        return None;
+    }
+    [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|e| e.decode(s).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 fn secret_texts(v: &Value, out: &mut Vec<String>) {

@@ -113,7 +113,8 @@ of.
 
 ## Manifests from resources
 
-Resources the workload depends on can return Kubernetes manifests, such as
+Resources the workload depends on, directly or through other resources, can
+return Kubernetes manifests, such as
 the [template driver](template.md#manifests) does. The workload applies them
 with its own objects, by each manifest's `location`:
 
@@ -130,10 +131,13 @@ For example, a `k8s-service-account` resource returns a ServiceAccount for
 is applied before the workload's own objects, and the pods use it.
 
 A manifest may not be a Namespace (the namespace comes from the definition),
-a Secret, or hold a secret value: the executor refuses those before any
-workload sees them, since manifests are recorded like plain outputs. One that
-collides with an object the workload renders, or with another manifest, is
-refused too. Plans list these objects beside the workload's own.
+a Secret, or hold a secret value the resource's driver call saw, as written or
+base64-encoded: the executor refuses those before any workload sees them,
+since manifests are recorded like plain outputs. The check is a safeguard,
+not a proof: a secret transformed some other way is not recognised, so
+return secrets as secret outputs. A manifest that collides with an object the
+workload renders, or with another manifest, is refused too. Plans list these
+objects beside the workload's own.
 
 ### Shared objects
 
@@ -148,6 +152,18 @@ object only when no other workload marks it, with preconditions on the
 object's UID and version: a workload marking it meanwhile keeps it. A plan
 lists such a release as a `Delete`, so it needs a permit, though the object
 stays while another workload uses it.
+
+Two cases need a person:
+
+- An object belongs to the resource that made it. When that resource's ID
+  changes, it gets a new GUResID, and its object of the same name is refused
+  as another resource's. Rename the object in the manifest, or delete the
+  old object once no workload uses it.
+- The workload's record of an object lives in its cookie, which openporch
+  keeps when a call returns. If the server stops while a call creates an
+  object, the record can be lost; the object then stays, unmarked, with the
+  resource's annotation, and the next deployment of a workload using the
+  resource takes it up again.
 
 ## Outputs
 

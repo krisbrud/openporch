@@ -2407,3 +2407,60 @@ mod pins;
 mod recovery;
 mod teardown;
 mod workloads;
+
+/// A workload gets the manifests of every resource it depends on, directly
+/// or not, and none from resources it does not depend on.
+#[test]
+fn a_workload_gets_the_manifests_of_everything_it_depends_on() {
+    let node = |d: &str, deps: &[&str]| openporch_core::graph::Node {
+        descriptor: Descriptor::parse(d).unwrap(),
+        definition: "def".parse().unwrap(),
+        driver_type: "test/fake".into(),
+        params: None,
+        requests: Vec::new(),
+        depends_on: deps.iter().map(|d| Descriptor::parse(d).unwrap()).collect(),
+    };
+    let web = "workload.default#modules.web";
+    let db = "postgres.default#modules.web.externals.db";
+    let sa = "k8s-service-account.default#sa";
+    let other = "k8s-service-account.default#other";
+    let graph = openporch_core::graph::ResourceGraph {
+        nodes: [
+            node(web, &[db]),
+            node(db, &[sa]),
+            node(sa, &[]),
+            node(other, &[]),
+        ]
+        .into_iter()
+        .map(|n| (n.descriptor.clone(), n))
+        .collect(),
+        layers: Vec::new(),
+    };
+    let done: BTreeMap<Descriptor, Done> = [(sa, "1"), (other, "2"), (db, "3")]
+        .into_iter()
+        .map(|(d, g)| {
+            let outputs = ResourceOutputs {
+                guresid: Some(Guresid::new(g.repeat(32)).unwrap()),
+                manifests: if d == db {
+                    Vec::new()
+                } else {
+                    vec![ResourceManifest {
+                        source: String::new(),
+                        location: "pod".into(),
+                        data: json!({"serviceAccountName": d}),
+                    }]
+                },
+                ..Default::default()
+            };
+            (Descriptor::parse(d).unwrap(), Done { outputs })
+        })
+        .collect();
+    let got = workload_manifests(
+        &graph,
+        &graph.nodes[&Descriptor::parse(web).unwrap()],
+        &done,
+    );
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].source, "1".repeat(32));
+    assert_eq!(got[0].data["serviceAccountName"], sa);
+}

@@ -97,6 +97,14 @@ pub(super) fn wanted(
                 "{what} needs an `apiVersion` and a `kind`"
             )));
         };
+        for field in ["labels", "annotations"] {
+            let v = &object["metadata"][field];
+            if !(v.is_null() || v.is_object()) {
+                return Err(invalid(format!(
+                    "{what} ({kind}): `metadata.{field}` must be a map"
+                )));
+            }
+        }
         let name = object["metadata"]["name"]
             .as_str()
             .unwrap_or_default()

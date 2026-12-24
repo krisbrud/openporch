@@ -49,8 +49,10 @@ manifest within the map.
 Workloads that depend on the resource and run on the `openporch/kubernetes`
 driver apply its manifests (see [kubernetes.md](kubernetes.md#manifests-from-resources)).
 Other drivers ignore them. Manifests are kept like plain outputs, so a manifest
-may not be a `Secret` or hold a secret value anywhere: the resource fails, naming
-the manifest by its position. Return secrets as secret outputs instead.
+may not be a `Secret` or hold a secret value: one that holds a secret the
+template saw, as written or base64-encoded, fails the resource, naming the
+manifest by its position. Other encodings are not recognised, so return secrets
+as secret outputs instead.
 
 ```yaml
 service-account:

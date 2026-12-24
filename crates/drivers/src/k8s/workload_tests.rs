@@ -1243,6 +1243,14 @@ async fn manifests_from_resources_are_refused_before_any_call() {
             )],
             "needs a `metadata.name`",
         ),
+        (
+            vec![manifest(
+                "namespace",
+                json!({"apiVersion": "v1", "kind": "ServiceAccount",
+                    "metadata": {"name": "a", "annotations": []}}),
+            )],
+            "`metadata.annotations` must be a map",
+        ),
     ];
     for (manifests, expected) in cases {
         let mut req = offline(web());
