@@ -70,6 +70,26 @@ struct Inventory {
     /// it is one this apply made.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     applying: String,
+    /// The API server the objects were applied to. Empty in a cookie
+    /// written before it was recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    server: String,
+}
+
+impl Inventory {
+    /// Refuses to act for an inventory recorded on another cluster: what it
+    /// records is not there, and acting would lose track of it.
+    fn on(&self, server: &str) -> Result<(), DriverError> {
+        if self.server.is_empty() || self.server == server {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "this workload's objects are on the cluster at `{}`, but its definition now points \
+             at `{server}`; openporch does not move a workload between clusters. Point the \
+             definition back and remove the workload, then deploy it to the new cluster",
+            self.server
+        )))
+    }
 }
 
 /// The annotation carrying [`Inventory::creating`]'s ID.
@@ -517,6 +537,7 @@ impl KubernetesWorkload {
                         ..Default::default()
                     });
                     inventory.creating = Some((inputs.namespace.clone(), id.clone()));
+                    inventory.server = inputs.access.server.clone();
                     write_cookie(&inventory).ok()
                 };
                 let body = json!({
@@ -604,6 +625,9 @@ impl KubernetesWorkload {
                 planned.fingerprint
             )));
         }
+        if let Some(p) = &previous {
+            p.on(&inputs.access.server)?;
+        }
         let client = KubeClient::new(&inputs.access)?;
         let (namespace_uid, namespace_owned) = self
             .namespace(&client, req, &inputs, previous.as_ref())
@@ -629,8 +653,10 @@ impl KubernetesWorkload {
                 ready_pods: String::new(),
                 creating: None,
                 applying: String::new(),
+                server: String::new(),
             },
         };
+        inventory.server = inputs.access.server.clone();
         inventory.creating = None;
         // A retry keeps the ID of the apply it repeats, so it recognizes
         // the objects that apply made.
@@ -909,6 +935,7 @@ impl KubernetesWorkload {
             return Ok(Observation::Absent { cookie: None });
         };
         let inputs = Inputs::parse(req)?;
+        inventory.on(&inputs.access.server)?;
         let (rendered, _, _) = Self::render(req, &inventory.namespace, b"")?;
         let client = KubeClient::new(&inputs.access)?;
         let mut present = 0;
@@ -1082,6 +1109,7 @@ impl KubernetesWorkload {
             }
             return Ok(DeleteOutcome::Deleted);
         };
+        inventory.on(&inputs.access.server)?;
         // An apply that was stopped before it recorded an object it made
         // left its ID on it; such objects go too.
         if !inventory.applying.is_empty() {

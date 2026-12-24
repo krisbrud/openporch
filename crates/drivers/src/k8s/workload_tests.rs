@@ -1063,3 +1063,24 @@ fn a_cluster_server_with_a_query_or_fragment_is_refused() {
     }
     super::super::client::check_server("https://k/proxy").unwrap();
 }
+
+#[tokio::test]
+async fn a_workload_is_not_moved_between_clusters() {
+    let driver = KubernetesWorkload::new();
+    let mut inv = inventory("shop-dev", &[("Deployment", "web")]);
+    inv.server = "https://old.example".into();
+    let req = with_cookie(offline(web()), &inv);
+    let e = driver.put(&req).await.unwrap_err();
+    assert!(e.to_string().contains("https://old.example"), "{e}");
+    let e = driver.delete(&req).await.unwrap_err();
+    assert!(e.to_string().contains("does not move a workload"), "{e}");
+    match driver.get(&req).await.unwrap() {
+        Observation::Failed { error } => {
+            assert!(
+                error.to_string().contains("does not move a workload"),
+                "{error}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+}

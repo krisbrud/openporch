@@ -103,8 +103,12 @@ service accounts cannot be requested.
    With `deploy.status: deploy`, and for a CronJob, the workload is ready once
    applied.
 
-The driver's cookie keeps the inventory: the namespace, its UID, whether
-openporch owns it, and the kind, name and UID of each applied object.
+The driver's cookie keeps the inventory: the cluster's API server, the
+namespace, its UID, whether openporch owns it, and the kind, name and UID of
+each applied object. A workload is not moved between clusters: when the
+definition points at another API server, deploying, observing and removing
+are refused until it points back, so the old objects are never lost track
+of.
 
 ## Outputs
 
