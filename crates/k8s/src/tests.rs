@@ -511,6 +511,19 @@ fn render_checks_run_before_placeholders_resolve() {
     bad["containers"]["second"] = json!({"image": "."});
     let e = preflight_unresolved(&bad).unwrap_err();
     assert!(e.0.contains("has no image"), "{e}");
+    // Only the placeholder stands in; the text around it is still checked.
+    let mut bad = web(json!({}));
+    bad["containers"]["main"]["files"] = json!({"/x": {"content": "a", "mode": "a${values.mode}"}});
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("mode"), "{e}");
+    // A placeholder number stands in too, so the fields beside it are checked.
+    let e = preflight_unresolved(&web(json!({"service": {"ports": {"http": {
+        "port": "${values.port}", "protocol": "SCTP"}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("SCTP"), "{e}");
+    preflight_unresolved(&web(json!({"service": {"ports": {"http": {
+        "port": "${values.port}"}}}})))
+    .unwrap();
     // A placeholder in a key is never resolved, so its error stands.
     let e = preflight_unresolved(&json!({"containers": {"${values.name}": {"image": "nginx"}}}))
         .unwrap_err();

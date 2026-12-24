@@ -228,7 +228,7 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     }
     // What fails to parse only because of a placeholder is set aside, and
     // the rest is still checked.
-    let Some(pruned) = without_placeholder_errors::<Spec>(spec) else {
+    let Some((pruned, mut used)) = without_placeholder_errors::<Spec>(spec) else {
         return parse(spec).map(|_| ());
     };
     let mut spec = parse(&pruned)?;
@@ -249,6 +249,9 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     for n in 1..=MAX_STAND_INS {
         let e = match render_check(&spec) {
             Ok(()) => return Ok(()),
+            // An error about a stand-in is about the placeholder it stands
+            // for, which waits for its value.
+            Err(e) if used.iter().any(|u| mentions(&e.0, u)) => return Ok(()),
             Err(e) if !e.0.contains("${") => return Err(e),
             Err(e) => e,
         };
@@ -267,6 +270,7 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
                 Ok(()) => return Ok(()),
                 Err(next) if next.0 != e.0 && !mentions(&next.0, &stand_in) => {
                     passed = Some(tried);
+                    used.push(stand_in);
                     break;
                 }
                 Err(_) => {}
@@ -329,12 +333,12 @@ fn quoted_placeholder(message: &str) -> Option<String> {
     Some(message[start..=start + end].to_owned())
 }
 
-/// Replaces every string value containing `placeholder` with `with`.
-/// Returns whether any was replaced.
+/// Replaces `placeholder` with `with` in every string value, keeping the
+/// text around it. Returns whether any was replaced.
 fn replace_strings(v: &mut Value, placeholder: &str, with: &str) -> bool {
     match v {
         Value::String(s) if s.contains(placeholder) => {
-            *s = with.to_owned();
+            *s = s.replace(placeholder, with);
             true
         }
         Value::Array(items) => {
@@ -360,16 +364,26 @@ fn unresolved(v: &Value) -> bool {
     v.to_string().contains("${")
 }
 
-/// `v` without the values that keep it from parsing as a `T` only because
-/// they hold placeholders (a number written as `${values.port}`), or a
-/// required field such a removal left missing. `None` when it fails to
-/// parse for another reason.
-fn without_placeholder_errors<T: serde::de::DeserializeOwned>(v: &Value) -> Option<Value> {
+/// `v` parsing as a `T` despite values that hold placeholders where a
+/// number or boolean goes (a port written as `${values.port}`): each is
+/// replaced by a stand-in number or `true` when that parses, so the fields
+/// beside it are still checked, and removed otherwise, with any required
+/// field such a removal left missing. Also returns the stand-ins used.
+/// `None` when it fails to parse for another reason.
+fn without_placeholder_errors<T: serde::de::DeserializeOwned>(
+    v: &Value,
+) -> Option<(Value, Vec<String>)> {
+    let fails_at = |v: &Value| {
+        serde_path_to_error::deserialize::<_, T>(v.clone())
+            .err()
+            .map(|e| e.path().to_string())
+    };
     let mut current = v.clone();
     let mut removed: Vec<Vec<Step>> = Vec::new();
-    for _ in 0..256 {
+    let mut used = Vec::new();
+    for n in 0..256 {
         let Err(e) = serde_path_to_error::deserialize::<_, T>(current.clone()) else {
-            return Some(current);
+            return Some((current, used));
         };
         // The innermost value the error's path reaches.
         let mut path = Vec::new();
@@ -392,6 +406,22 @@ fn without_placeholder_errors<T: serde::de::DeserializeOwned>(v: &Value) -> Opti
         if path.is_empty() || !(unresolved(at) || below_removed) {
             return None;
         }
+        if at.as_str().is_some_and(|s| s.contains("${")) {
+            let failed = e.path().to_string();
+            let stood_in = [Value::from(20000 + n), Value::from(true)]
+                .into_iter()
+                .find_map(|stand_in| {
+                    let mut tried = current.clone();
+                    set_at(&mut tried, &path, stand_in.clone());
+                    (fails_at(&tried).as_deref() != Some(failed.as_str()))
+                        .then_some((tried, stand_in))
+                });
+            if let Some((tried, stand_in)) = stood_in {
+                current = tried;
+                used.push(stand_in.to_string());
+                continue;
+            }
+        }
         remove_at(&mut current, &path);
         removed.push(path);
     }
@@ -412,6 +442,21 @@ impl Step {
             Step::Index(i) => v.get(i),
         }
     }
+}
+
+fn set_at(v: &mut Value, path: &[Step], value: Value) {
+    let mut at = v;
+    for step in path {
+        let next = match step {
+            Step::Key(k) => at.get_mut(k),
+            Step::Index(i) => at.get_mut(*i),
+        };
+        match next {
+            Some(n) => at = n,
+            None => return,
+        }
+    }
+    *at = value;
 }
 
 fn remove_at(v: &mut Value, path: &[Step]) {
