@@ -151,6 +151,8 @@ pub(super) fn recorded_job(
     let recorded = Recorded::of(r)?;
     let invalid = |what: &str| format!("the stored {what} ID is invalid");
     Ok(ProvisionJob {
+        // No operation: the job only reads or observes, and records
+        // nothing, which the executor tells by the empty ID.
         operation_id: String::new(),
         attempt: 0,
         descriptor: Descriptor::parse(&r.descriptor).map_err(|_| invalid("resource"))?,

@@ -952,7 +952,21 @@ where
             if !short_lived {
                 continue;
             }
-            match self.current_secrets(source, check_criteria, log).await {
+            // Observing is a short read; a source that hangs, including
+            // while its credentials are read, must not use up the time of
+            // the call that waits for it.
+            let observed = tokio::time::timeout(
+                SOURCE_OBSERVE_TIMEOUT,
+                self.current_secrets(source, check_criteria, log),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ExecFailure::Retryable {
+                    error: "observing it took longer than a minute".into(),
+                    retry_after: None,
+                })
+            });
+            match observed {
                 Ok(secrets) => {
                     for (key, value) in secrets {
                         outputs.insert((source.guresid.to_string(), key), value);
@@ -999,8 +1013,6 @@ where
         } = self
             .request_with(driver, job, &sources, check_criteria, &BTreeMap::new(), log)
             .await?;
-        // Observing is a short read; a source that hangs must not use up the
-        // time of the call that waits for it.
         let observation = with_timeout(timeout.min(SOURCE_OBSERVE_TIMEOUT), driver.get(&req))
             .await
             .map_err(|e| log.failure(driver_failure(e)))?;

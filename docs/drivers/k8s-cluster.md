@@ -91,7 +91,8 @@ resource that uses it is changed, deleted or has its runtime status read, the
 cluster resource is observed, which mints a fresh token for that one call.
 Recovering an operation whose outcome is unknown observes the cluster the same
 way. Nothing is stored. Should the observation fail, or take longer than a
-minute, the stored token is used and the resource's log says so. One call
+minute, the stored token is used and the resource's log says so (recovery keeps no
+log of its observations, so there the fallback is silent). One call
 that itself runs longer than fifteen minutes, such as a workload rollout with
 a longer `deploy.timeout`, can still see its token expire partway through.
 
