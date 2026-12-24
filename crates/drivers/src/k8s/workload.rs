@@ -94,6 +94,12 @@ struct Owned {
 pub struct KubernetesWorkload {
     info: DriverInfo,
     kinds: Kinds,
+    /// The state of each `put` in flight, by GUResID, checkpointed before
+    /// each change it makes. A call stopped at its deadline never returns
+    /// its cookie, so `cancel` returns this one instead: what a retry needs
+    /// to recognise what the call did, such as a namespace it asked to
+    /// create.
+    in_flight: std::sync::Mutex<std::collections::HashMap<String, Cookie>>,
 }
 
 impl Default for KubernetesWorkload {
@@ -144,10 +150,11 @@ impl KubernetesWorkload {
                     observe: true,
                     recover: true,
                     preview: true,
-                    cancel: false,
+                    cancel: true,
                 },
             },
             kinds: Kinds::default(),
+            in_flight: Default::default(),
         }
     }
 }
@@ -486,6 +493,9 @@ impl KubernetesWorkload {
                         ENV_LABEL: req.context.env,
                     }, "annotations": {CREATE_ID: id}},
                 });
+                if let Some(cookie) = pending() {
+                    self.checkpoint(req, cookie);
+                }
                 let res = client
                     .create("/api/v1/namespaces", &body)
                     .await
@@ -510,6 +520,20 @@ impl KubernetesWorkload {
             }
             _ => Err(answer(client, "reading the namespace", &res)),
         }
+    }
+
+    /// Records the state a `put` reached, for `cancel`.
+    fn checkpoint(&self, req: &DriverRequest, cookie: Cookie) {
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.insert(req.guresid.to_string(), cookie);
+        }
+    }
+
+    fn in_flight_take(&self, req: &DriverRequest) -> Option<Cookie> {
+        self.in_flight
+            .lock()
+            .ok()
+            .and_then(|mut in_flight| in_flight.remove(&req.guresid.to_string()))
     }
 
     async fn kind_of(&self, client: &KubeClient, object: &Value) -> Result<Kind, DriverError> {
@@ -590,6 +614,9 @@ impl KubernetesWorkload {
             let kind_name = object["kind"].as_str().unwrap_or_default();
             let name = object["metadata"]["name"].as_str().unwrap_or_default();
             let path = kind.object(&inputs.namespace, name);
+            if let Ok(cookie) = write_cookie(&inventory) {
+                self.checkpoint(req, cookie);
+            }
             // Apply only to what is ours: an object the inventory records
             // with the same UID, or one an apply of ours made though its
             // answer was lost. Anything else of the same name is someone
@@ -1437,7 +1464,26 @@ impl Driver for KubernetesWorkload {
     }
 
     fn put<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, PutOutcome> {
-        Box::pin(self.apply(req))
+        Box::pin(async move {
+            let outcome = self.apply(req).await;
+            // Finished: the outcome carries the cookie.
+            self.in_flight_take(req);
+            outcome
+        })
+    }
+
+    /// A call stopped at its deadline is dropped; what it checkpointed comes
+    /// back with the failure, so the next call knows what it did.
+    fn cancel<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Observation> {
+        Box::pin(async move {
+            let error = DriverError::Transient {
+                message: "stopped at the deadline".into(),
+                retry_after: None,
+            };
+            Ok(Observation::Failed {
+                error: error.with_cookie(self.in_flight_take(req)),
+            })
+        })
     }
 
     fn get<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Observation> {

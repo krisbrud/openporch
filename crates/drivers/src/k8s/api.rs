@@ -151,7 +151,7 @@ fn valid_api_version(s: &str) -> bool {
 }
 
 /// Every namespaced kind the cluster serves that objects can be listed and
-/// deleted in, at each group's preferred version. Events are left out: they
+/// deleted in (a kind that can be deleted but not listed is an `Err`), at each group's preferred version. Events are left out: they
 /// only describe other objects. `Err` names a group whose discovery failed,
 /// so the caller cannot know the namespace is empty.
 pub(crate) async fn namespaced_kinds(client: &KubeClient) -> Result<Vec<Kind>, String> {
@@ -188,36 +188,46 @@ pub(crate) async fn namespaced_kinds(client: &KubeClient) -> Result<Vec<Kind>, S
         if !(200..300).contains(&res.status) {
             return Err(format!("`{version}`: HTTP {}", res.status));
         }
-        kinds.extend(listable(&version, &res.body));
+        kinds.extend(listable(&version, &res.body)?);
     }
     Ok(kinds)
 }
 
 /// The namespaced kinds in one version's discovery document that can be
-/// listed and deleted.
-pub(crate) fn listable(version: &str, discovery: &Value) -> Vec<Kind> {
+/// deleted, all of which must be listable: `Err` names one that cannot be
+/// listed, as what it holds cannot be seen.
+pub(crate) fn listable(version: &str, discovery: &Value) -> Result<Vec<Kind>, String> {
     let group = version.split_once('/').map_or("", |(g, _)| g);
-    discovery["resources"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["namespaced"].as_bool() == Some(true))
-        .filter(|r| {
-            let verbs: Vec<&str> = r["verbs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            verbs.contains(&"list") && verbs.contains(&"delete")
-        })
-        .filter_map(|r| r["name"].as_str())
-        .filter(|name| !name.contains('/'))
-        .filter(|name| !(*name == "events" && (group.is_empty() || group == "events.k8s.io")))
-        .map(|name| Kind {
+    let mut kinds = Vec::new();
+    for r in discovery["resources"].as_array().into_iter().flatten() {
+        let Some(name) = r["name"].as_str() else {
+            continue;
+        };
+        if r["namespaced"].as_bool() != Some(true) || name.contains('/') {
+            continue;
+        }
+        let verbs: Vec<&str> = r["verbs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !verbs.contains(&"delete") {
+            continue;
+        }
+        if !verbs.contains(&"list") {
+            return Err(format!(
+                "`{name}` in `{version}` can be deleted but not listed"
+            ));
+        }
+        if name == "events" && (group.is_empty() || group == "events.k8s.io") {
+            continue;
+        }
+        kinds.push(Kind {
             api_version: version.to_owned(),
             plural: name.to_owned(),
             namespaced: true,
-        })
-        .collect()
+        });
+    }
+    Ok(kinds)
 }

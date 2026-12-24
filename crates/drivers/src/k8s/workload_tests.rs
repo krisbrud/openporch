@@ -815,15 +815,21 @@ fn every_namespaced_kind_that_can_be_listed_and_deleted_is_checked() {
         {"name": "pods", "namespaced": true, "verbs": ["get", "list"]},
         {"name": "events", "namespaced": true, "verbs": ["list", "delete"]},
     ]});
-    let kinds = super::api::listable("example.com/v1", &discovery);
+    let kinds = super::api::listable("example.com/v1", &discovery).unwrap();
     let names: Vec<_> = kinds.iter().map(|k| k.plural.as_str()).collect();
     assert_eq!(names, ["widgets", "events"]);
     assert_eq!(
         kinds[0].collection("team"),
         "/apis/example.com/v1/namespaces/team/widgets"
     );
-    let core = super::api::listable("v1", &discovery);
+    let core = super::api::listable("v1", &discovery).unwrap();
     assert!(core.iter().all(|k| k.plural != "events"));
+    // What can be deleted but not listed cannot be seen, so emptiness
+    // cannot be shown.
+    let hidden = json!({"resources": [
+        {"name": "secrets2", "namespaced": true, "verbs": ["get", "delete"]}]});
+    let e = super::api::listable("example.com/v1", &hidden).unwrap_err();
+    assert!(e.contains("not listed"), "{e}");
 }
 
 #[test]
@@ -995,4 +1001,27 @@ async fn remove_until_gone(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     panic!("namespace `{ns}` was kept: {:?}", lines.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_call_stopped_at_its_deadline_returns_its_checkpoint() {
+    let driver = KubernetesWorkload::new();
+    let req = request("web", web(), json!({}), json!({}));
+    let pending = Inventory {
+        namespace: "team".into(),
+        creating: Some(("team".into(), "abc".into())),
+        ..Default::default()
+    };
+    driver.checkpoint(&req, write_cookie(&pending).unwrap());
+    let Observation::Failed { error } = driver.cancel(&req).await.unwrap() else {
+        panic!("not failed");
+    };
+    let (_, cookie) = error.split();
+    let back: Inventory = serde_json::from_str(&cookie.unwrap().data).unwrap();
+    assert_eq!(back, pending);
+    // Taken once: a later cancellation has nothing to return.
+    let Observation::Failed { error } = driver.cancel(&req).await.unwrap() else {
+        panic!("not failed");
+    };
+    assert!(error.split().1.is_none());
 }
