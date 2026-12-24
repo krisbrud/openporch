@@ -82,6 +82,9 @@ pub(super) fn auth(
     }
 }
 
+/// The field manager openporch applies as.
+pub const FIELD_MANAGER: &str = "openporch";
+
 /// Calls one cluster's API.
 #[derive(Clone)]
 pub struct KubeClient {
@@ -200,6 +203,59 @@ impl KubeClient {
     pub async fn get(&self, path: &str) -> Result<KubeResponse, DriverError> {
         self.send(self.http.get(format!("{}{path}", self.server)), path)
             .await
+    }
+
+    /// `POST path` with a JSON body, such as creating a namespace.
+    pub async fn create(&self, path: &str, body: &Value) -> Result<KubeResponse, DriverError> {
+        let req = self
+            .http
+            .post(format!("{}{path}", self.server))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        self.send(req, path).await
+    }
+
+    /// Server-side applies `object` at `path` as field manager `openporch`,
+    /// without forcing conflicts.
+    pub async fn apply(&self, path: &str, object: &Value) -> Result<KubeResponse, DriverError> {
+        self.apply_as(path, object, FIELD_MANAGER, false).await
+    }
+
+    /// Server-side applies `object` at `path` as `manager`.
+    pub(crate) async fn apply_as(
+        &self,
+        path: &str,
+        object: &Value,
+        manager: &str,
+        force: bool,
+    ) -> Result<KubeResponse, DriverError> {
+        let req = self
+            .http
+            .patch(format!(
+                "{}{path}?fieldManager={manager}&force={force}",
+                self.server
+            ))
+            .header("content-type", "application/apply-patch+yaml")
+            // JSON is YAML.
+            .body(object.to_string());
+        self.send(req, path).await
+    }
+
+    /// `DELETE path`, only if the object still has `uid` when one is given,
+    /// with its dependents deleted in the background.
+    pub async fn delete(&self, path: &str, uid: Option<&str>) -> Result<KubeResponse, DriverError> {
+        let mut options = serde_json::json!({
+            "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background",
+        });
+        if let Some(uid) = uid {
+            options["preconditions"] = serde_json::json!({"uid": uid});
+        }
+        let req = self
+            .http
+            .delete(format!("{}{path}", self.server))
+            .header("content-type", "application/json")
+            .body(options.to_string());
+        self.send(req, path).await
     }
 
     /// Sends `req` with the credentials and reads a JSON body.

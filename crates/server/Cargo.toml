@@ -17,6 +17,7 @@ openporch-core.workspace = true
 openporch-store.workspace = true
 openporch-drivers.workspace = true
 openporch-engine.workspace = true
+openporch-k8s.workspace = true
 axum.workspace = true
 base64.workspace = true
 clap.workspace = true

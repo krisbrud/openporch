@@ -281,6 +281,7 @@ pub const BUILTIN_DRIVERS: &[&str] = &[
     "openporch/opentofu",
     "openporch/k8s-cluster-static",
     "openporch/k8s-cluster-eks",
+    "openporch/kubernetes",
 ];
 
 /// The built-in Kubernetes workload driver, the one driver that receives

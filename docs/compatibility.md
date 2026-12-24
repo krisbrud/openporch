@@ -15,7 +15,7 @@ major version.
 | Score import | `apiVersion: score.dev/v1b1` | `crates/core/src/workload.rs` | Refused with `400` |
 | Resource type catalog | `v1` | [`schemas/catalog/v1`](../schemas/catalog/v1) | Inputs and outputs outside a type's schema are refused |
 | HTTP drivers | `openporch-http/1` | `Openporch-Protocol` header; [HTTP drivers](drivers/http.md) | Registering or calling a driver that reports another version fails, naming both versions |
-| Built-in drivers | `builtin` | `openporch/echo`, `openporch/none`, `openporch/template`, `openporch/opentofu`, `openporch/k8s-cluster-static`, `openporch/k8s-cluster-eks` | Not applicable: they ship with the server |
+| Built-in drivers | `builtin` | `openporch/echo`, `openporch/none`, `openporch/template`, `openporch/opentofu`, `openporch/k8s-cluster-static`, `openporch/k8s-cluster-eks`, `openporch/kubernetes` | Not applicable: they ship with the server |
 | Driver cookies | Each driver's `cookie_version` | `DriverInfo` | A cookie of another version is not kept, and the operation's outcome is recorded as unknown until it is observed |
 | OpenTofu provider | Plugin protocol 6, against API contract `1` | `provider/main.go` | OpenTofu reports the protocol mismatch |
 

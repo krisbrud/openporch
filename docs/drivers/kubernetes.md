@@ -1,0 +1,114 @@
+# The Kubernetes workload driver
+
+`openporch/kubernetes` runs container workloads on a Kubernetes cluster. A
+`workload` definition for a class, such as `kubernetes`, uses it; workloads
+whose `metadata.class` matches are rendered into Kubernetes objects and
+applied to the cluster and namespace the definition's inputs name. It drives
+`workload` resources only.
+
+## Inputs
+
+| Input | Kind | Required | Meaning |
+| --- | --- | --- | --- |
+| `server` | value | yes | The API server's `https://` URL, usually `${resources.k8s-cluster.outputs.server}` |
+| `ca_data` | value | no | The server's CA, usually `${resources.k8s-cluster.outputs.ca_data}` |
+| `cluster` | value | no | The cluster's name, used in outputs and footprints |
+| `namespace` | value | yes | The namespace the workload goes into, such as `${resources.k8s-namespace.outputs.namespace}` |
+| `adopt_namespace` | value | no | `true` to deploy into a namespace openporch did not create (see below) |
+| `timeout` | value | no | The call timeout, as for every driver |
+| `token` | secret | one of | A bearer token, usually `${resources.k8s-cluster.outputs.token}` |
+| `client_cert`, `client_key` | secret | one of | A client certificate and key |
+
+Referencing the `k8s-cluster` and `k8s-namespace` outputs adds those resources
+to the graph, so they are provisioned before the workload. Definitions are
+checked when written: unknown inputs, a missing `server` or `namespace`, and
+credentials other than a token or a certificate and key are refused.
+
+```json
+{
+  "id": "kubernetes-workloads",
+  "type": "workload",
+  "driver_type": "openporch/kubernetes",
+  "driver_inputs": {
+    "values": {
+      "cluster": "${resources.k8s-cluster.outputs.name}",
+      "server": "${resources.k8s-cluster.outputs.server}",
+      "ca_data": "${resources.k8s-cluster.outputs.ca_data}",
+      "namespace": "${resources.k8s-namespace.outputs.namespace}"
+    },
+    "secrets": {"token": "${resources.k8s-cluster.outputs.token}"}
+  },
+  "criteria": [{"class": "kubernetes"}]
+}
+```
+
+## What runs
+
+The workload is rendered without cluster access (`crates/k8s`): a Deployment,
+or a CronJob for a workload with exactly one schedule trigger; a Service when
+it has ports; a ConfigMap for plain files; a Secret for secret variables and
+files. Each object carries the labels `app.kubernetes.io/managed-by:
+openporch`, `openporch.dev/app`, `openporch.dev/env` and
+`openporch.dev/workload`.
+
+Before a deployment changes anything, preflight refuses workloads the driver
+cannot run: function workloads, queue, topic and stream triggers, more than one
+schedule, a schedule beside HTTP or ports, and `target.kubernetes` fields
+other than `replicas`, `pod.annotations`, `pod.labels`, `pod.nodeSelector`,
+`service.type` and `service.annotations`. Privileged pods, host mounts and
+service accounts cannot be requested.
+
+## Applying
+
+1. **Namespace.** A missing namespace is created with the openporch labels and
+   its UID is recorded. An existing namespace openporch created for the same
+   app and environment is used as is. Any other existing namespace is refused
+   unless the definition sets `adopt_namespace: true`; an adopted namespace is
+   recorded as not owned and is never deleted.
+2. **Server-side apply.** Each object is applied with field manager
+   `openporch` and without forcing conflicts. When another controller owns a
+   field openporch sets, the apply fails with the API server's `409` message
+   and changes nothing of the other controller's; resolve it by changing the
+   other controller or the workload.
+3. **Pruning.** Objects an earlier version applied that this one no longer
+   renders, such as the Service after the ports were removed, are deleted. So
+   are the objects left in the old namespace when the namespace changes, and
+   that namespace when openporch created it. Deletions are destructive, so the
+   driver plans them (`Delete <namespace>/<kind>/<name>`) and the deployment
+   needs a permit for that plan; updates and creations need none.
+4. **Readiness.** With `deploy.status: available` (the default) a Deployment
+   is ready once Kubernetes has observed the new generation and every desired
+   replica is updated and available, within `deploy.timeout` (default `5m`).
+   A Deployment that does not get there fails with the reason and the first
+   pod's last status, such as `container main waiting: CrashLoopBackOff`.
+   With `deploy.status: deploy`, and for a CronJob, the workload is ready once
+   applied.
+
+The driver's cookie keeps the inventory: the namespace, its UID, whether
+openporch owns it, and the kind, name and UID of each applied object.
+
+## Outputs
+
+| Output | Contents |
+| --- | --- |
+| `namespace` | The namespace |
+| `cluster` | The `cluster` input, when given |
+| `url` | With a Service: `http://<workload>.<namespace>.svc.cluster.local:<first port>` |
+
+## Removal
+
+Removing the workload deletes the objects in its inventory, each only if it
+still has the recorded UID, with its dependents (ReplicaSets, pods, Jobs)
+deleted in the background. Without an inventory, the objects are found by
+their labels. The namespace is deleted afterwards only when openporch owns it,
+its UID matches, and nothing else is in it: objects the workload did not
+create, such as another workload's, keep it, and the run log names them.
+
+## Testing
+
+`just test-k8s` runs the ignored tests in `crates/drivers/src/k8s` against the
+current kubeconfig context; the "Kubernetes drivers against kind" CI job runs
+them on kind. They cover apply, idempotent re-apply, a field conflict, pruning
+with a permit, a CronJob, a crash-looping container, adoption, and removal of
+the workload and its namespace. With `OPENPORCH_TEST_K8S_PODS=0` they skip what
+needs running pods, for an API server without nodes.

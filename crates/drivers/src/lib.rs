@@ -48,6 +48,7 @@ pub fn check_definition_inputs(
         "openporch/opentofu" => opentofu::check_definition(values, secrets),
         "openporch/k8s-cluster-static" => k8s::check_static_definition(values, secrets),
         "openporch/k8s-cluster-eks" => k8s::check_eks_definition(values, secrets),
+        "openporch/kubernetes" => k8s::check_workload_definition(values, secrets),
         _ => Ok(()),
     }
 }

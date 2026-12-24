@@ -622,6 +622,7 @@ fn registry_holds_builtins_and_reserves_their_namespace() {
             "openporch/echo",
             "openporch/k8s-cluster-eks",
             "openporch/k8s-cluster-static",
+            "openporch/kubernetes",
             "openporch/none",
             "openporch/template"
         ]

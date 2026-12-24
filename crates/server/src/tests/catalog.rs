@@ -11,7 +11,7 @@ impl Server {
         self.call(Method::PUT, path, Some(token), Some(body)).await
     }
 
-    async fn created(&self, path: &str, body: Value) -> Value {
+    pub(super) async fn created(&self, path: &str, body: Value) -> Value {
         let (s, b) = self.post(path, &self.admin, body).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
         b

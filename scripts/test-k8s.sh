@@ -20,4 +20,6 @@ if [ -n "$OPENPORCH_TEST_K8S_CLIENT_CERT" ] && [ -n "$OPENPORCH_TEST_K8S_CLIENT_
   export OPENPORCH_TEST_K8S_CLIENT_CERT OPENPORCH_TEST_K8S_CLIENT_KEY
 fi
 
-cargo test -p openporch-drivers real_static_cluster -- --ignored
+# kind runs pods, so readiness and crash loops are checked too.
+export OPENPORCH_TEST_K8S_PODS="${OPENPORCH_TEST_K8S_PODS:-1}"
+cargo test -p openporch-drivers --lib k8s:: -- --ignored

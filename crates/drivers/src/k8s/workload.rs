@@ -1,0 +1,1121 @@
+//! `openporch/kubernetes`: applies a container workload to a cluster.
+//!
+//! A call renders the workload with `openporch-k8s` (pure, no cluster
+//! access), makes sure the namespace exists, server-side applies the objects
+//! as field manager `openporch` without forcing conflicts, prunes the objects
+//! an earlier version owned that the new one no longer has, and waits for
+//! readiness. The cookie keeps the inventory: the namespace's UID and whether
+//! openporch created it, and the UID of every object applied.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use openporch_k8s::{
+    APP_LABEL, ENV_LABEL, Input, MANAGED_BY, PodPatch, Rendered, Shape, WORKLOAD_LABEL,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use super::api::{Kind, Kinds};
+use super::client::{ClusterAccess, KubeClient, KubeResponse, auth};
+use super::{invalid, opt_str};
+use crate::{
+    Action, Capabilities, Cookie, DeleteOutcome, Driver, DriverError, DriverFuture, DriverInfo,
+    DriverOutputs, DriverRequest, Footprint, Observation, Plan, PutOutcome, Targets,
+};
+
+const ID: &str = openporch_core::catalog::KUBERNETES_DRIVER;
+
+/// The cookie format this driver writes.
+const COOKIE_VERSION: u32 = 1;
+
+/// How often readiness is checked.
+const POLL: Duration = Duration::from_secs(3);
+
+/// The default for `deploy.timeout`.
+const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Kinds that can hold objects in a namespace openporch did not put there,
+/// checked before an owned namespace is deleted.
+const CHECKED_KINDS: [(&str, &str); 9] = [
+    ("apps/v1", "Deployment"),
+    ("apps/v1", "ReplicaSet"),
+    ("batch/v1", "CronJob"),
+    ("batch/v1", "Job"),
+    ("v1", "Service"),
+    ("v1", "ConfigMap"),
+    ("v1", "Secret"),
+    ("v1", "ServiceAccount"),
+    ("v1", "PersistentVolumeClaim"),
+];
+
+/// What the cookie records.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Inventory {
+    namespace: String,
+    namespace_uid: String,
+    /// Whether openporch created the namespace; an adopted one is kept.
+    namespace_owned: bool,
+    objects: Vec<Owned>,
+    /// Unix seconds by which the workload must be ready.
+    #[serde(default)]
+    ready_by: u64,
+    /// Whether readiness means more than having applied.
+    #[serde(default)]
+    wait: bool,
+    /// The random key of the pod template's configuration hash.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hash_key: String,
+    /// What the workload left in another namespace when its namespace
+    /// changed, removed once the new one is applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_from: Option<Box<Inventory>>,
+}
+
+impl Inventory {
+    /// Records `object`, replacing an earlier record of the same object.
+    fn record(&mut self, object: Owned) {
+        self.objects
+            .retain(|o| !(o.kind == object.kind && o.name == object.name));
+        self.objects.push(object);
+    }
+}
+
+/// An object openporch applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Owned {
+    api_version: String,
+    kind: String,
+    name: String,
+    uid: String,
+}
+
+/// Applies container workloads to the cluster and namespace its definition's
+/// inputs name.
+#[derive(Debug)]
+pub struct KubernetesWorkload {
+    info: DriverInfo,
+    kinds: Kinds,
+}
+
+impl Default for KubernetesWorkload {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KubernetesWorkload {
+    pub fn new() -> Self {
+        Self {
+            info: DriverInfo {
+                id: ID.into(),
+                protocol_version: "builtin".into(),
+                cookie_version: COOKIE_VERSION,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "values": {
+                            "type": "object",
+                            "properties": {
+                                "cluster": {"type": "string"},
+                                "server": {"type": "string"},
+                                "ca_data": {"type": "string"},
+                                "namespace": {"type": "string"},
+                                "adopt_namespace": {"type": "boolean"},
+                                "timeout": {}
+                            },
+                            "required": ["server", "namespace"]
+                        },
+                        "secrets": {
+                            "type": "object",
+                            "properties": {
+                                "token": {"type": "string"},
+                                "client_cert": {"type": "string"},
+                                "client_key": {"type": "string"}
+                            }
+                        }
+                    }
+                }),
+                output_schema: json!({"type": "object"}),
+                capabilities: Capabilities {
+                    targets: Targets {
+                        resources: false,
+                        workloads: true,
+                        triggers: true,
+                    },
+                    observe: true,
+                    recover: true,
+                    preview: true,
+                    cancel: false,
+                },
+            },
+            kinds: Kinds::default(),
+        }
+    }
+}
+
+/// The definition's inputs.
+struct Inputs {
+    access: ClusterAccess,
+    cluster: Option<String>,
+    namespace: String,
+    adopt_namespace: bool,
+}
+
+impl Inputs {
+    fn parse(req: &DriverRequest) -> Result<Self, DriverError> {
+        if req.resource_type != "workload" {
+            return Err(invalid(format!(
+                "driver `{ID}` provisions only workloads, not `{}`",
+                req.resource_type
+            )));
+        }
+        check_values(&req.values)?;
+        let namespace = opt_str(&req.values, "namespace", "input")?
+            .ok_or_else(|| invalid(format!("`{ID}` needs the input `namespace`")))?;
+        if !dns_label(namespace) {
+            return Err(invalid(format!(
+                "`{namespace}` is not a Kubernetes namespace name: lowercase letters, digits \
+                 and `-`, up to 63 characters"
+            )));
+        }
+        let server = opt_str(&req.values, "server", "input")?
+            .ok_or_else(|| invalid(format!("`{ID}` needs the input `server`")))?;
+        let adopt_namespace = match req.values.get("adopt_namespace") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(invalid("`adopt_namespace` must be true or false")),
+        };
+        Ok(Self {
+            access: ClusterAccess {
+                server: server.to_owned(),
+                ca_data: opt_str(&req.values, "ca_data", "input")?.map(str::to_owned),
+                auth: auth(req.secrets.expose(), "secret input")?,
+            },
+            cluster: opt_str(&req.values, "cluster", "input")?.map(str::to_owned),
+            namespace: namespace.to_owned(),
+            adopt_namespace,
+        })
+    }
+}
+
+fn check_values(values: &Map<String, Value>) -> Result<(), DriverError> {
+    for key in values.keys() {
+        if !matches!(
+            key.as_str(),
+            "cluster" | "server" | "ca_data" | "namespace" | "adopt_namespace" | "timeout"
+        ) {
+            return Err(invalid(format!(
+                "unknown `{ID}` input `{key}`; the inputs are `cluster`, `server`, `ca_data`, \
+                 `namespace`, `adopt_namespace` and `timeout`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a definition's inputs without calling the cluster.
+pub(crate) fn check_definition(
+    values: &Map<String, Value>,
+    secrets: &Map<String, Value>,
+) -> Result<(), String> {
+    check_values(values).map_err(|e| e.to_string())?;
+    for key in ["server", "namespace"] {
+        if !values.contains_key(key) {
+            return Err(format!("`{ID}` needs the input `{key}`"));
+        }
+    }
+    let stand_ins = secrets
+        .keys()
+        .map(|k| (k.clone(), Value::from("stand-in")))
+        .collect();
+    auth(&stand_ins, "secret input").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The workload document with secrets in place, and where the secrets are
+/// in it.
+fn spec(req: &DriverRequest) -> Result<(Value, Vec<Vec<String>>), DriverError> {
+    let spec = req
+        .resource_secrets
+        .expose()
+        .get("spec")
+        .or_else(|| req.resource.get("spec"))
+        .cloned()
+        .ok_or_else(|| invalid("the workload has no `spec`"))?;
+    let paths = req
+        .resource_secret_paths
+        .iter()
+        .filter_map(|p| match p.split_first() {
+            Some((first, rest)) if first == "spec" => Some(rest.to_vec()),
+            _ => None,
+        })
+        .collect();
+    Ok((spec, paths))
+}
+
+fn workload_id(req: &DriverRequest) -> Result<String, DriverError> {
+    req.resource
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("the workload has no `id`"))
+}
+
+/// `deploy.status` and `deploy.timeout`: whether to wait, and for how long.
+fn readiness(spec: &Value, shape: &Shape) -> Result<(bool, Duration), DriverError> {
+    let deploy = spec.get("deploy");
+    let status = deploy
+        .and_then(|d| d.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("available");
+    if !matches!(status, "available" | "deploy") {
+        return Err(invalid(format!(
+            "`deploy.status` must be `available` or `deploy`, not `{status}`"
+        )));
+    }
+    let timeout = match deploy.and_then(|d| d.get("timeout")) {
+        None | Some(Value::Null) => DEFAULT_READY_TIMEOUT,
+        Some(v) => crate::run::parse_timeout(v)
+            .filter(|t| *t <= crate::MAX_TIMEOUT)
+            .ok_or_else(|| invalid(format!("`deploy.timeout` {v} is not a duration")))?,
+    };
+    // A CronJob is ready once its specification is stored.
+    let wait = status == "available" && *shape == Shape::Deployment;
+    Ok((wait, timeout))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn read_cookie(req: &DriverRequest) -> Result<Option<Inventory>, DriverError> {
+    match &req.cookie {
+        None => Ok(None),
+        Some(c) if c.version == COOKIE_VERSION => serde_json::from_str(&c.data)
+            .map(Some)
+            .map_err(|e| invalid(format!("the driver's cookie is unreadable: {e}"))),
+        Some(c) => Err(invalid(format!(
+            "the driver's cookie has version {}, not {COOKIE_VERSION}",
+            c.version
+        ))),
+    }
+}
+
+fn write_cookie(inventory: &Inventory) -> Result<Cookie, DriverError> {
+    Cookie::new(
+        COOKIE_VERSION,
+        serde_json::to_string(inventory).map_err(|e| invalid(e.to_string()))?,
+    )
+}
+
+/// A failure for an unexpected answer to `what`.
+fn answer(client: &KubeClient, what: &str, res: &KubeResponse) -> DriverError {
+    let message = format!(
+        "{what} failed with HTTP {}: {}",
+        res.status,
+        client.status_message(&res.body)
+    );
+    match res.status {
+        409 => DriverError::Invalid {
+            code: None,
+            message: format!(
+                "{message}. Another field manager owns a field openporch sets; openporch does \
+                 not force ownership, so change the other controller or the workload"
+            ),
+        },
+        408 | 429 | 500..=599 => DriverError::Transient {
+            message,
+            retry_after: None,
+        },
+        _ => invalid(message),
+    }
+}
+
+impl KubernetesWorkload {
+    /// Renders the workload. `hash_key` keys the pod template's
+    /// configuration hash; only `put` applies what it renders, so other
+    /// calls may pass any key.
+    fn render(
+        req: &DriverRequest,
+        namespace: &str,
+        hash_key: &[u8],
+    ) -> Result<(Rendered, Shape, Value), DriverError> {
+        let (spec, secret_paths) = spec(req)?;
+        let shape = openporch_k8s::preflight(&spec).map_err(|e| invalid(e.0))?;
+        let id = workload_id(req)?;
+        let patches: Vec<PodPatch> = Vec::new();
+        let rendered = openporch_k8s::render(&Input {
+            app: &req.context.app,
+            env: &req.context.env,
+            workload: &id,
+            namespace,
+            deployment: None,
+            spec: &spec,
+            secret_paths: &secret_paths,
+            patches: &patches,
+            hash_key,
+        })
+        .map_err(|e| invalid(e.0))?;
+        Ok((rendered, shape, spec))
+    }
+
+    /// Makes sure the namespace exists, creating it when missing. Returns its
+    /// UID and whether openporch owns it.
+    async fn namespace(
+        &self,
+        client: &KubeClient,
+        req: &DriverRequest,
+        inputs: &Inputs,
+        previous: Option<&Inventory>,
+    ) -> Result<(String, bool), DriverError> {
+        let path = format!("/api/v1/namespaces/{}", inputs.namespace);
+        let res = client.get(&path).await?;
+        match res.status {
+            200 => {
+                let uid = res.body["metadata"]["uid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                if res.body["status"]["phase"] == "Terminating" {
+                    return Err(DriverError::Transient {
+                        message: format!(
+                            "namespace `{}` is being deleted; deploy again once it is gone",
+                            inputs.namespace
+                        ),
+                        retry_after: Some(Duration::from_secs(10)),
+                    });
+                }
+                if let Some(p) = previous
+                    && p.namespace == inputs.namespace
+                    && p.namespace_uid == uid
+                {
+                    return Ok((uid, p.namespace_owned));
+                }
+                let labels = &res.body["metadata"]["labels"];
+                let ours = labels[MANAGED_BY] == "openporch"
+                    && labels[APP_LABEL] == req.context.app.as_str()
+                    && labels[ENV_LABEL] == req.context.env.as_str();
+                if ours {
+                    return Ok((uid, true));
+                }
+                if inputs.adopt_namespace {
+                    req.log.line(&format!(
+                        "adopting namespace `{}` (UID {uid}); openporch will never delete it",
+                        inputs.namespace
+                    ));
+                    return Ok((uid, false));
+                }
+                Err(invalid(format!(
+                    "namespace `{}` already exists and openporch did not create it for this \
+                     environment; set `adopt_namespace: true` in the workload definition to \
+                     deploy into it (an adopted namespace is never deleted), or choose another \
+                     namespace",
+                    inputs.namespace
+                )))
+            }
+            404 => {
+                let body = json!({
+                    "apiVersion": "v1", "kind": "Namespace",
+                    "metadata": {"name": inputs.namespace, "labels": {
+                        MANAGED_BY: "openporch",
+                        APP_LABEL: req.context.app,
+                        ENV_LABEL: req.context.env,
+                    }},
+                });
+                let res = client.create("/api/v1/namespaces", &body).await?;
+                match res.status {
+                    200..=299 => {
+                        let uid = res.body["metadata"]["uid"].as_str().unwrap_or_default();
+                        req.log.line(&format!(
+                            "created namespace `{}` (UID {uid})",
+                            inputs.namespace
+                        ));
+                        Ok((uid.to_owned(), true))
+                    }
+                    // Created meanwhile, perhaps by another workload: look again.
+                    409 => Err(DriverError::Transient {
+                        message: format!("namespace `{}` was created meanwhile", inputs.namespace),
+                        retry_after: Some(Duration::from_secs(1)),
+                    }),
+                    _ => Err(answer(client, "creating the namespace", &res)),
+                }
+            }
+            _ => Err(answer(client, "reading the namespace", &res)),
+        }
+    }
+
+    async fn kind_of(&self, client: &KubeClient, object: &Value) -> Result<Kind, DriverError> {
+        let api_version = object["apiVersion"].as_str().unwrap_or_default();
+        let kind = object["kind"].as_str().unwrap_or_default();
+        self.kinds.resolve(client, api_version, kind).await
+    }
+
+    async fn apply(&self, req: &DriverRequest) -> Result<PutOutcome, DriverError> {
+        let inputs = Inputs::parse(req)?;
+        let previous = read_cookie(req)?;
+        // The key stays with the workload, so its hash changes only with
+        // its configuration.
+        let hash_key = match previous.as_ref().map(|p| p.hash_key.as_str()) {
+            Some(k) if !k.is_empty() => k.to_owned(),
+            _ => {
+                let bytes: [u8; 32] = rand::random();
+                bytes.iter().map(|b| format!("{b:02x}")).collect()
+            }
+        };
+        let (rendered, shape, spec) = Self::render(req, &inputs.namespace, hash_key.as_bytes())?;
+        let (wait, timeout) = readiness(&spec, &shape)?;
+        let planned = changes(&rendered, previous.as_ref(), &inputs.namespace);
+        let destructive: Vec<&str> = planned
+            .actions
+            .iter()
+            .filter(|(a, _)| *a == Action::Delete)
+            .map(|(_, what)| what.as_str())
+            .collect();
+        if !destructive.is_empty() && req.permit.as_deref() != Some(planned.fingerprint.as_str()) {
+            return Err(invalid(format!(
+                "the change deletes {}; it needs a permit for plan {}",
+                destructive.join(", "),
+                planned.fingerprint
+            )));
+        }
+        let client = KubeClient::new(&inputs.access)?;
+        let (namespace_uid, namespace_owned) = self
+            .namespace(&client, req, &inputs, previous.as_ref())
+            .await?;
+
+        // Until the apply finishes, the inventory keeps every object an
+        // earlier call applied, so a retry or a removal still finds them.
+        let mut inventory = match previous.clone() {
+            Some(p) if p.namespace == inputs.namespace => Inventory {
+                namespace_uid: namespace_uid.clone(),
+                namespace_owned,
+                ..p
+            },
+            moved => Inventory {
+                namespace: inputs.namespace.clone(),
+                namespace_uid: namespace_uid.clone(),
+                namespace_owned,
+                objects: Vec::new(),
+                ready_by: 0,
+                wait,
+                hash_key: String::new(),
+                moved_from: moved.map(Box::new),
+            },
+        };
+        inventory.hash_key = hash_key;
+        inventory.ready_by = now() + timeout.as_secs();
+        inventory.wait = wait;
+        let mut applied = Vec::new();
+        for object in &rendered.objects {
+            let kind = self.kind_of(&client, object).await?;
+            let kind_name = object["kind"].as_str().unwrap_or_default();
+            let name = object["metadata"]["name"].as_str().unwrap_or_default();
+            let res = client
+                .apply(&kind.object(&inputs.namespace, name), object)
+                .await?;
+            if !(200..300).contains(&res.status) {
+                let cookie = write_cookie(&inventory).ok();
+                return Err(
+                    answer(&client, &format!("applying {kind_name} `{name}`"), &res)
+                        .with_cookie(cookie),
+                );
+            }
+            let owned = Owned {
+                api_version: kind.api_version.clone(),
+                kind: kind_name.to_owned(),
+                name: name.to_owned(),
+                uid: res.body["metadata"]["uid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            };
+            inventory.record(owned.clone());
+            applied.push(owned);
+            req.log.line(&format!("applied {kind_name} `{name}`"));
+        }
+
+        // Objects an earlier version owned that this one does not.
+        let stale: Vec<Owned> = inventory
+            .objects
+            .iter()
+            .filter(|o| !applied.iter().any(|a| a.kind == o.kind && a.name == o.name))
+            .cloned()
+            .collect();
+        for old in &stale {
+            self.delete_object(&client, &inputs.namespace, old, req)
+                .await
+                .map_err(|e| e.with_cookie(write_cookie(&inventory).ok()))?;
+            inventory
+                .objects
+                .retain(|o| !(o.kind == old.kind && o.name == old.name));
+        }
+        if let Some(moved) = inventory.moved_from.take()
+            && let Err(e) = self.remove_inventory(&client, req, &moved).await
+        {
+            inventory.moved_from = Some(moved);
+            return Err(e.with_cookie(write_cookie(&inventory).ok()));
+        }
+
+        let cookie = write_cookie(&inventory)?;
+        if !wait {
+            return Ok(PutOutcome::Ready {
+                outputs: outputs(&inputs, &rendered, &inventory),
+                cookie: Some(cookie),
+            });
+        }
+        Ok(PutOutcome::InProgress {
+            poll_after: POLL,
+            cookie: Some(cookie),
+        })
+    }
+
+    async fn delete_object(
+        &self,
+        client: &KubeClient,
+        namespace: &str,
+        object: &Owned,
+        req: &DriverRequest,
+    ) -> Result<(), DriverError> {
+        let kind = self
+            .kinds
+            .resolve(client, &object.api_version, &object.kind)
+            .await?;
+        let uid = (!object.uid.is_empty()).then_some(object.uid.as_str());
+        let res = client
+            .delete(&kind.object(namespace, &object.name), uid)
+            .await?;
+        match res.status {
+            200..=299 => {
+                req.log
+                    .line(&format!("deleted {} `{}`", object.kind, object.name));
+                Ok(())
+            }
+            // Gone already, or replaced by another object of the same name,
+            // which is not openporch's to delete.
+            404 | 409 => Ok(()),
+            _ => Err(answer(
+                client,
+                &format!("deleting {} `{}`", object.kind, object.name),
+                &res,
+            )),
+        }
+    }
+
+    /// Observes readiness of an applied workload.
+    async fn observe(&self, req: &DriverRequest) -> Result<Observation, DriverError> {
+        let Some(inventory) = read_cookie(req)? else {
+            return Ok(Observation::Absent { cookie: None });
+        };
+        let inputs = Inputs::parse(req)?;
+        let (rendered, _, _) = Self::render(req, &inventory.namespace, b"")?;
+        let client = KubeClient::new(&inputs.access)?;
+        let mut present = 0;
+        let mut deployment = None;
+        for o in &inventory.objects {
+            let kind = self.kinds.resolve(&client, &o.api_version, &o.kind).await?;
+            let res = client
+                .get(&kind.object(&inventory.namespace, &o.name))
+                .await?;
+            match res.status {
+                200 => {
+                    present += 1;
+                    if o.kind == "Deployment" {
+                        deployment = Some(res.body);
+                    }
+                }
+                404 => {}
+                _ => {
+                    return Err(answer(
+                        &client,
+                        &format!("reading {} `{}`", o.kind, o.name),
+                        &res,
+                    ));
+                }
+            }
+        }
+        if present == 0 {
+            return Ok(Observation::Absent {
+                cookie: req.cookie.clone(),
+            });
+        }
+        if present < inventory.objects.len() {
+            return Ok(Observation::Failed {
+                error: invalid(format!(
+                    "{} of the workload's {} objects in namespace `{}` are missing; deploy again \
+                     to restore them",
+                    inventory.objects.len() - present,
+                    inventory.objects.len(),
+                    inventory.namespace
+                )),
+            });
+        }
+        let ready = || Observation::Ready {
+            outputs: outputs(&inputs, &rendered, &inventory),
+            cookie: req.cookie.clone(),
+        };
+        let Some(d) = deployment.filter(|_| inventory.wait) else {
+            return Ok(ready());
+        };
+        match deployment_state(&d) {
+            DeploymentState::Ready => Ok(ready()),
+            DeploymentState::Stuck(reason) => Ok(Observation::Failed {
+                error: invalid(self.failure(&client, &inventory, &d, &reason).await),
+            }),
+            DeploymentState::Progressing(_) if now() < inventory.ready_by => {
+                Ok(Observation::InProgress {
+                    poll_after: POLL,
+                    cookie: req.cookie.clone(),
+                })
+            }
+            DeploymentState::Progressing(reason) => Ok(Observation::Failed {
+                error: invalid(
+                    self.failure(
+                        &client,
+                        &inventory,
+                        &d,
+                        &format!("not available within `deploy.timeout`: {reason}"),
+                    )
+                    .await,
+                ),
+            }),
+        }
+    }
+
+    /// Why the Deployment is not available, with the last status of its pods.
+    async fn failure(
+        &self,
+        client: &KubeClient,
+        inventory: &Inventory,
+        deployment: &Value,
+        reason: &str,
+    ) -> String {
+        let name = deployment["metadata"]["name"].as_str().unwrap_or_default();
+        let mut message = format!("Deployment `{name}` {reason}");
+        let selector = deployment["spec"]["selector"]["matchLabels"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let path = format!(
+            "/api/v1/namespaces/{}/pods?labelSelector={}",
+            inventory.namespace,
+            encode(&selector)
+        );
+        if let Ok(res) = client.get(&path).await
+            && let Some(pod) = res.body["items"].as_array().and_then(|p| p.first())
+            && let Some(status) = pod_status(pod)
+        {
+            message.push_str(&format!(
+                "; pod `{}`: {status}",
+                pod["metadata"]["name"].as_str().unwrap_or("?")
+            ));
+        }
+        client.status_message(&json!({"message": message}))
+    }
+
+    async fn remove(&self, req: &DriverRequest) -> Result<DeleteOutcome, DriverError> {
+        let inputs = Inputs::parse(req)?;
+        let client = KubeClient::new(&inputs.access)?;
+        let inventory = match read_cookie(req)? {
+            Some(i) => i,
+            // Without an inventory, find the workload's objects by their labels.
+            None => self.find(&client, req, &inputs).await?,
+        };
+        self.remove_inventory(&client, req, &inventory).await?;
+        Ok(DeleteOutcome::Deleted)
+    }
+
+    /// Deletes what `inventory` records, and its namespace when openporch
+    /// created it and nothing else is left in it.
+    async fn remove_inventory(
+        &self,
+        client: &KubeClient,
+        req: &DriverRequest,
+        inventory: &Inventory,
+    ) -> Result<(), DriverError> {
+        if let Some(moved) = &inventory.moved_from {
+            Box::pin(self.remove_inventory(client, req, moved)).await?;
+        }
+        for o in &inventory.objects {
+            self.delete_object(client, &inventory.namespace, o, req)
+                .await?;
+        }
+        if inventory.namespace_owned && !inventory.namespace_uid.is_empty() {
+            self.delete_namespace(client, req, inventory).await?;
+        }
+        Ok(())
+    }
+
+    /// The workload's objects, found by labels, as an inventory that owns no
+    /// namespace.
+    async fn find(
+        &self,
+        client: &KubeClient,
+        req: &DriverRequest,
+        inputs: &Inputs,
+    ) -> Result<Inventory, DriverError> {
+        let id = workload_id(req)?;
+        let selector = format!(
+            "{MANAGED_BY}=openporch,{APP_LABEL}={},{ENV_LABEL}={},{WORKLOAD_LABEL}={id}",
+            req.context.app, req.context.env
+        );
+        let mut objects = Vec::new();
+        for (api_version, kind) in [
+            ("apps/v1", "Deployment"),
+            ("batch/v1", "CronJob"),
+            ("v1", "Service"),
+            ("v1", "ConfigMap"),
+            ("v1", "Secret"),
+        ] {
+            let k = self.kinds.resolve(client, api_version, kind).await?;
+            let res = client
+                .get(&format!(
+                    "{}?labelSelector={}",
+                    k.collection(&inputs.namespace),
+                    encode(&selector)
+                ))
+                .await?;
+            match res.status {
+                200 => {}
+                404 => continue,
+                _ => return Err(answer(client, &format!("listing {kind}s"), &res)),
+            }
+            for item in res.body["items"].as_array().into_iter().flatten() {
+                objects.push(Owned {
+                    api_version: api_version.into(),
+                    kind: kind.into(),
+                    name: item["metadata"]["name"].as_str().unwrap_or_default().into(),
+                    uid: item["metadata"]["uid"].as_str().unwrap_or_default().into(),
+                });
+            }
+        }
+        Ok(Inventory {
+            namespace: inputs.namespace.clone(),
+            objects,
+            ..Default::default()
+        })
+    }
+
+    /// Deletes the namespace openporch created when nothing else is left in
+    /// it. Objects it did not put there keep the namespace.
+    async fn delete_namespace(
+        &self,
+        client: &KubeClient,
+        req: &DriverRequest,
+        inventory: &Inventory,
+    ) -> Result<(), DriverError> {
+        let ns = &inventory.namespace;
+        let mut others = Vec::new();
+        for (api_version, kind) in CHECKED_KINDS {
+            let k = self.kinds.resolve(client, api_version, kind).await?;
+            let res = client.get(&k.collection(ns)).await?;
+            if res.status == 404 {
+                continue;
+            }
+            if res.status != 200 {
+                return Err(answer(client, &format!("listing {kind}s in `{ns}`"), &res));
+            }
+            for item in res.body["items"].as_array().into_iter().flatten() {
+                let name = item["metadata"]["name"].as_str().unwrap_or_default();
+                let uid = item["metadata"]["uid"].as_str().unwrap_or_default();
+                let being_deleted = inventory.objects.iter().any(|o| o.uid == uid)
+                    || item["metadata"]["deletionTimestamp"].is_string();
+                // What Kubernetes creates in every namespace, and what the
+                // workload's own controllers create, which goes with them.
+                let default = matches!(
+                    (kind, name),
+                    ("ConfigMap", "kube-root-ca.crt") | ("ServiceAccount", "default")
+                ) || item["type"] == "kubernetes.io/service-account-token";
+                let child = item["metadata"]["ownerReferences"]
+                    .as_array()
+                    .is_some_and(|refs| {
+                        refs.iter().any(|r| {
+                            let owner = r["uid"].as_str().unwrap_or_default();
+                            inventory.objects.iter().any(|o| o.uid == owner)
+                        })
+                    });
+                if !being_deleted && !default && !child {
+                    others.push(format!("{kind} `{name}`"));
+                }
+            }
+        }
+        if !others.is_empty() {
+            others.truncate(5);
+            req.log.line(&format!(
+                "kept namespace `{ns}`: it holds objects this workload did not create ({}); \
+                 delete it yourself once they are no longer needed",
+                others.join(", ")
+            ));
+            return Ok(());
+        }
+        let res = client
+            .delete(
+                &format!("/api/v1/namespaces/{ns}"),
+                Some(&inventory.namespace_uid),
+            )
+            .await?;
+        match res.status {
+            200..=299 => {
+                req.log.line(&format!("deleted namespace `{ns}`"));
+                Ok(())
+            }
+            404 | 409 => Ok(()),
+            _ => Err(answer(client, &format!("deleting namespace `{ns}`"), &res)),
+        }
+    }
+}
+
+/// How far a Deployment is.
+#[derive(Debug, PartialEq, Eq)]
+enum DeploymentState {
+    Ready,
+    Progressing(String),
+    /// Kubernetes gave up on the rollout.
+    Stuck(String),
+}
+
+fn deployment_state(d: &Value) -> DeploymentState {
+    let int = |v: &Value| v.as_i64().unwrap_or(0);
+    let desired = d["spec"]["replicas"].as_i64().unwrap_or(1);
+    let status = &d["status"];
+    for c in status["conditions"].as_array().into_iter().flatten() {
+        if c["type"] == "Progressing" && c["status"] == "False" {
+            return DeploymentState::Stuck(format!(
+                "stopped progressing: {}",
+                c["message"].as_str().unwrap_or("no message")
+            ));
+        }
+    }
+    if int(&status["observedGeneration"]) < int(&d["metadata"]["generation"]) {
+        return DeploymentState::Progressing("the new specification is not observed yet".into());
+    }
+    let updated = int(&status["updatedReplicas"]);
+    let available = int(&status["availableReplicas"]);
+    let total = int(&status["replicas"]);
+    if updated >= desired && available >= desired && total <= desired {
+        DeploymentState::Ready
+    } else {
+        DeploymentState::Progressing(format!(
+            "{available} of {desired} replicas available, {updated} updated"
+        ))
+    }
+}
+
+/// A pod's last waiting or termination reason and message.
+fn pod_status(pod: &Value) -> Option<String> {
+    for c in pod["status"]["containerStatuses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = c["name"].as_str().unwrap_or("?");
+        for (state, key) in [
+            (&c["state"]["waiting"], "waiting"),
+            (&c["lastState"]["terminated"], "terminated"),
+            (&c["state"]["terminated"], "terminated"),
+        ] {
+            if let Some(reason) = state["reason"].as_str() {
+                let message = state["message"].as_str().unwrap_or("");
+                let exit = state["exitCode"]
+                    .as_i64()
+                    .map(|c| format!(" (exit code {c})"))
+                    .unwrap_or_default();
+                return Some(format!(
+                    "container `{name}` {key}: {reason}{exit}{}",
+                    if message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {message}")
+                    }
+                ));
+            }
+        }
+    }
+    let conditions = pod["status"]["conditions"].as_array()?;
+    conditions
+        .iter()
+        .find(|c| c["status"] == "False" && c["message"].is_string())
+        .map(|c| {
+            format!(
+                "{}: {}",
+                c["reason"].as_str().unwrap_or("not ready"),
+                c["message"].as_str().unwrap_or_default()
+            )
+        })
+}
+
+/// What a `put` changes.
+struct Planned {
+    actions: Vec<(Action, String)>,
+    fingerprint: String,
+}
+
+/// The changes applying `rendered` into `namespace` makes, given the
+/// inventory of the previous call. The fingerprint covers the actions and
+/// the inventory they were planned against, never object contents, which
+/// hold secret values.
+fn changes(rendered: &Rendered, previous: Option<&Inventory>, namespace: &str) -> Planned {
+    let mut actions = Vec::new();
+    let here = previous.filter(|p| p.namespace == namespace);
+    if here.is_none() {
+        actions.push((Action::Create, format!("Namespace/{namespace}")));
+    }
+    for o in &rendered.objects {
+        let kind = o["kind"].as_str().unwrap_or_default();
+        let name = o["metadata"]["name"].as_str().unwrap_or_default();
+        let known =
+            here.is_some_and(|p| p.objects.iter().any(|k| k.kind == kind && k.name == name));
+        let action = if known {
+            Action::Update
+        } else {
+            Action::Create
+        };
+        actions.push((action, format!("{namespace}/{kind}/{name}")));
+    }
+    let mut left = Vec::new();
+    let mut pending = previous;
+    while let Some(p) = pending {
+        left.push(p);
+        pending = p.moved_from.as_deref();
+    }
+    for p in left {
+        for o in &p.objects {
+            let renders = p.namespace == namespace
+                && rendered.objects.iter().any(|r| {
+                    r["kind"].as_str() == Some(o.kind.as_str())
+                        && r["metadata"]["name"].as_str() == Some(o.name.as_str())
+                });
+            if !renders {
+                actions.push((
+                    Action::Delete,
+                    format!("{}/{}/{}", p.namespace, o.kind, o.name),
+                ));
+            }
+        }
+        if p.namespace != namespace && p.namespace_owned {
+            actions.push((Action::Delete, format!("Namespace/{}", p.namespace)));
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(&actions, previous)).unwrap_or_default());
+    let fingerprint = hash
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Planned {
+        actions,
+        fingerprint,
+    }
+}
+
+/// The workload's outputs: where it runs and, with a Service, its in-cluster
+/// URL.
+fn outputs(inputs: &Inputs, rendered: &Rendered, inventory: &Inventory) -> DriverOutputs {
+    let mut values = Map::new();
+    values.insert("namespace".into(), inventory.namespace.clone().into());
+    if let Some(c) = &inputs.cluster {
+        values.insert("cluster".into(), c.clone().into());
+    }
+    if let Some(svc) = rendered.objects.iter().find(|o| o["kind"] == "Service") {
+        let name = svc["metadata"]["name"].as_str().unwrap_or_default();
+        if let Some(port) = svc["spec"]["ports"][0]["port"].as_u64() {
+            values.insert(
+                "url".into(),
+                format!(
+                    "http://{name}.{}.svc.cluster.local:{port}",
+                    inventory.namespace
+                )
+                .into(),
+            );
+        }
+    }
+    let cluster = inputs.cluster.as_deref().unwrap_or(&inputs.access.server);
+    DriverOutputs {
+        values,
+        footprint: Box::new(Footprint {
+            external_ids: inventory
+                .objects
+                .iter()
+                .map(|o| format!("{cluster}/{}/{}/{}", inventory.namespace, o.kind, o.name))
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Percent-encodes a label selector for a query string.
+fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+impl Driver for KubernetesWorkload {
+    fn info(&self) -> &DriverInfo {
+        &self.info
+    }
+
+    /// Previews from the rendered objects and the inventory, without calling
+    /// the cluster: objects the inventory lacks are created, the others
+    /// updated, and those the workload no longer renders deleted. A workload
+    /// the driver cannot run is refused before anything changes.
+    fn plan<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Plan> {
+        Box::pin(async move {
+            let inputs = Inputs::parse(req)?;
+            let (rendered, shape, spec) = Self::render(req, &inputs.namespace, b"")?;
+            readiness(&spec, &shape)?;
+            let planned = changes(&rendered, read_cookie(req)?.as_ref(), &inputs.namespace);
+            Ok(Plan::Actions {
+                actions: planned.actions,
+                fingerprint: planned.fingerprint,
+            })
+        })
+    }
+
+    fn put<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, PutOutcome> {
+        Box::pin(self.apply(req))
+    }
+
+    fn get<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Observation> {
+        Box::pin(async move {
+            match self.observe(req).await {
+                Err(e) if !e.is_retryable() => Ok(Observation::Failed { error: e }),
+                other => other,
+            }
+        })
+    }
+
+    fn delete<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, DeleteOutcome> {
+        Box::pin(self.remove(req))
+    }
+}
+
+#[cfg(test)]
+#[path = "workload_tests.rs"]
+mod tests;
