@@ -894,6 +894,10 @@ pub struct MapScope {
     pub shared: BTreeMap<String, ResourceOutputs>,
     /// Shared values, environment overrides already applied.
     pub values: BTreeMap<String, SharedValue>,
+    /// Whether `${pod.<path>}` stays as written for the workload's driver to
+    /// turn into a field reference. Only a driver that supports pod
+    /// references, the Kubernetes workload driver, sets it.
+    pub pod_refs: bool,
 }
 
 impl MapScope {
@@ -963,6 +967,10 @@ impl Scope for MapScope {
                 Some(SharedValue::Secret(_)) => Err(format!("secret value `{key}` has no fields")),
                 None => Err(format!("no shared value `{key}`")),
             },
+            Expr::Pod(path) if self.pod_refs => Ok(Lookup::Value(Value::String(format!(
+                "${{pod.{}}}",
+                path.join(".")
+            )))),
             Expr::Pod(path) => Err(format!(
                 "`pod.{}` needs a workload target that supports pod references",
                 path.join(".")

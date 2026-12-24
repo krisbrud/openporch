@@ -1,0 +1,241 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+fn input<'a>(spec: &'a Value, secret_paths: &'a [Vec<String>]) -> Input<'a> {
+    Input {
+        app: "shop",
+        env: "dev",
+        workload: "web",
+        namespace: "shop-dev",
+        deployment: None,
+        spec,
+        secret_paths,
+        patches: &[],
+    }
+}
+
+fn web(extra: Value) -> Value {
+    let mut spec = json!({"containers": {"main": {"image": "nginx"}}});
+    for (k, v) in extra.as_object().unwrap() {
+        spec[k] = v.clone();
+    }
+    spec
+}
+
+fn refused_in_preflight(spec: Value, expected: &str) {
+    let e = preflight(&spec).unwrap_err();
+    assert!(e.0.contains(expected), "{spec}: {e}");
+    let e = render(&input(&spec, &[])).unwrap_err();
+    assert!(e.0.contains(expected), "{spec}: {e}");
+}
+
+#[test]
+fn function_workloads_fail_preflight() {
+    let spec = json!({"function": {"package": {"type": "zip", "artifact": "s3://b/k", "runtime": "python3.12", "handler": "app.handler"}}});
+    refused_in_preflight(spec, "supports container workloads only");
+}
+
+#[test]
+fn unsupported_triggers_fail_preflight() {
+    refused_in_preflight(
+        web(json!({"triggers": {"orders": {"queue": {"resource": "orders"}}}})),
+        "`orders` is a queue trigger",
+    );
+    refused_in_preflight(
+        web(json!({"triggers": {"events": {"topic": {"resource": "events"}}}})),
+        "topic trigger",
+    );
+    refused_in_preflight(
+        web(
+            json!({"triggers": {"a": {"schedule": {"cron": "0 1 * * *"}}, "b": {"schedule": {"cron": "0 2 * * *"}}}}),
+        ),
+        "2 schedules",
+    );
+    refused_in_preflight(
+        web(json!({
+            "triggers": {"nightly": {"schedule": {"cron": "0 1 * * *"}}},
+            "service": {"ports": {"http": {"port": 80}}},
+        })),
+        "also serves HTTP",
+    );
+    refused_in_preflight(
+        web(
+            json!({"triggers": {"nightly": {"schedule": {"cron": "0 1 * * *", "input": {"a": 1}}}}}),
+        ),
+        "has an `input`",
+    );
+}
+
+#[test]
+fn shapes() {
+    assert_eq!(preflight(&web(json!({}))).unwrap(), Shape::Deployment);
+    assert_eq!(
+        preflight(&web(
+            json!({"triggers": {"nightly": {"schedule": {"cron": "0 3 * * *"}}}})
+        ))
+        .unwrap(),
+        Shape::CronJob {
+            cron: "0 3 * * *".into(),
+            timezone: None
+        }
+    );
+}
+
+#[test]
+fn target_fragments_are_validated() {
+    for (target, expected) in [
+        (json!({"privileged": true}), "unknown field `privileged`"),
+        (
+            json!({"pod": {"hostPath": "/"}}),
+            "unknown field `hostPath`",
+        ),
+        (
+            json!({"pod": {"serviceAccountName": "admin"}}),
+            "unknown field `serviceAccountName`",
+        ),
+        (
+            json!({"pod": {"labels": {"openporch.dev/app": "x"}}}),
+            "may not set `openporch.dev/app`",
+        ),
+        (
+            json!({"pod": {"annotations": {"kubernetes.io/x": "y"}}}),
+            "own that prefix",
+        ),
+        (
+            json!({"pod": {"labels": {"tier": "not valid!"}}}),
+            "not a valid label value",
+        ),
+        (
+            json!({"pod": {"annotations": {"bad key!": "x"}}}),
+            "not a valid Kubernetes key",
+        ),
+        (
+            json!({"service": {"type": "ExternalName"}}),
+            "not supported",
+        ),
+        (json!({"replicas": -1}), "not valid"),
+    ] {
+        refused_in_preflight(web(json!({"target": {"kubernetes": target}})), expected);
+    }
+    // Other drivers' fragments are theirs.
+    preflight(&web(json!({"target": {"lambda": {"anything": true}}}))).unwrap();
+}
+
+#[test]
+fn rendering_refuses_what_kubernetes_cannot_hold() {
+    for (spec, expected) in [
+        (
+            json!({"containers": {"Main": {"image": "nginx"}}}),
+            "container `Main`",
+        ),
+        (
+            json!({"containers": {"main": {"image": "."}}}),
+            "has no image",
+        ),
+        (json!({"containers": {}}), "has no containers"),
+        (
+            json!({"containers": {"main": {"image": "nginx", "variables": {"1BAD": "x"}}}}),
+            "not a valid environment variable name",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "variables": {"IP": "${pod.spec.containers}"}}}}),
+            "not a pod field",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "files": {"etc/x": {"content": "a"}}}}}),
+            "absolute path",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "files": {"/x": {"source": "x.txt"}}}}}),
+            "has no content",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "files": {"/x": {"content": "a", "mode": "9"}}}}}),
+            "not octal",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "resources": {"limits": {"cpu": "lots"}}}}}),
+            "not a Kubernetes quantity",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "livenessProbe": {}}}}),
+            "exactly one of `httpGet` and `exec`",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx"}}, "service": {"ports": {"HTTP": {"port": 80}, "b": {"port": 81}}}}),
+            "not a valid Kubernetes port name",
+        ),
+    ] {
+        let e = render(&input(&spec, &[])).unwrap_err();
+        assert!(e.0.contains(expected), "{spec}: {e}");
+    }
+    let spec = web(json!({}));
+    let mut i = input(&spec, &[]);
+    i.workload = "Web";
+    assert!(
+        render(&i)
+            .unwrap_err()
+            .0
+            .contains("not a valid Kubernetes name")
+    );
+}
+
+#[test]
+fn secrets_stay_out_of_arguments_errors_and_debug() {
+    let spec =
+        json!({"containers": {"main": {"image": "nginx", "args": ["--password", "hunter2"]}}});
+    let paths = [vec![
+        "containers".into(),
+        "main".into(),
+        "args".into(),
+        "1".into(),
+    ]];
+    let e = render(&input(&spec, &paths)).unwrap_err();
+    assert!(
+        e.0.contains("pass secrets as variables") && !e.0.contains("hunter2"),
+        "{e}"
+    );
+
+    let spec = json!({"containers": {"main": {"image": "nginx", "variables": {"P": "hunter2"}}}});
+    let paths = [vec![
+        "containers".into(),
+        "main".into(),
+        "variables".into(),
+        "P".into(),
+    ]];
+    let r = render(&input(&spec, &paths)).unwrap();
+    assert_eq!(r.objects[0]["kind"], "Secret");
+    assert_eq!(r.objects[0]["stringData"]["main.env.P"], "hunter2");
+    let deployment = r.objects[1].to_string();
+    assert!(!deployment.contains("hunter2"), "{deployment}");
+    let debug = format!("{r:?}");
+    assert_eq!(debug, r#"["Secret/web", "Deployment/web"]"#);
+}
+
+#[test]
+fn rendering_is_deterministic_and_restarts_pods_only_for_changed_configuration() {
+    let spec = json!({"containers": {"main": {"image": "nginx", "variables": {"P": "a"}}}});
+    let paths = [vec![
+        "containers".into(),
+        "main".into(),
+        "variables".into(),
+        "P".into(),
+    ]];
+    let hash = |spec: &Value, deployment| {
+        let mut i = input(spec, &paths);
+        i.deployment = deployment;
+        render(&i).unwrap().objects[1]["spec"]["template"].clone()
+    };
+    assert_eq!(hash(&spec, Some("d1")), hash(&spec, Some("d2")));
+    let changed = json!({"containers": {"main": {"image": "nginx", "variables": {"P": "b"}}}});
+    assert_ne!(hash(&spec, None), hash(&changed, None));
+}
+
+#[test]
+fn long_or_odd_ids_get_hashed_label_values() {
+    assert_eq!(label("shop"), json!("shop"));
+    let long = "a".repeat(64);
+    assert!(label(&long).as_str().unwrap().starts_with("h-"));
+    assert!(label_value(label(&long).as_str().unwrap()));
+}

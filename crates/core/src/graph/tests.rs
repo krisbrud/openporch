@@ -169,6 +169,22 @@ fn kubernetes_workload_definition_adds_cluster_nodes() {
 }
 
 #[test]
+fn cluster_definitions_stay_out_of_graphs_that_do_not_reference_them() {
+    // Cluster and namespace definitions exist, but the workload definition
+    // does not reference them, as on a Lambda-only platform.
+    let mut defs = base_defs();
+    defs.push(def("cluster", "k8s-cluster", json!({})));
+    defs.push(def(
+        "ns",
+        "k8s-namespace",
+        json!({"name": "${context.app.id}-${context.env.id}"}),
+    ));
+    let g = Fixture::new(defs).build(&set_of(&[WEB_DB])).unwrap();
+    let types: Vec<&str> = g.nodes.keys().map(|d| d.ty.as_str()).collect();
+    assert!(!types.iter().any(|t| t.starts_with("k8s-")), "{types:?}");
+}
+
+#[test]
 fn cycle_is_reported() {
     let mut defs = base_defs();
     defs[2] = def(

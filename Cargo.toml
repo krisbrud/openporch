@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/store",
     "crates/drivers",
+    "crates/k8s",
     "crates/engine",
     "crates/server",
     "crates/client",
@@ -22,6 +23,7 @@ publish = false
 openporch-core = { path = "crates/core" }
 openporch-store = { path = "crates/store" }
 openporch-drivers = { path = "crates/drivers" }
+openporch-k8s = { path = "crates/k8s" }
 openporch-engine = { path = "crates/engine" }
 openporch-client = { path = "crates/client" }
 aes-gcm = "0.10"
