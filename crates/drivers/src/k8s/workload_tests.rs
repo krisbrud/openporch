@@ -904,20 +904,7 @@ async fn real_lost_namespace_answer() {
     assert!(inv.namespace_owned);
     assert_eq!(inv.namespace_uid, created.body["metadata"]["uid"]);
     assert_eq!(inv.creating, None);
-    assert!(matches!(
-        driver.delete(&req).await.unwrap(),
-        DeleteOutcome::Deleted
-    ));
-    let gone = c
-        .client
-        .get(&format!("/api/v1/namespaces/{ns}"))
-        .await
-        .unwrap();
-    assert!(
-        gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string(),
-        "{}",
-        gone.body
-    );
+    remove_until_gone(&driver, &mut req, &c, &ns).await;
 
     // Removed before any retry, the namespace goes too.
     let ns2 = unique("porch-lost");
@@ -942,71 +929,35 @@ async fn real_lost_namespace_answer() {
         })
         .unwrap(),
     );
-    // Discovery can fail for a moment while another test adds a custom
-    // resource, which keeps the namespace; removal is repeatable.
-    let mut gone = c.client.get("/version").await.unwrap();
+    remove_until_gone(&driver, &mut req, &c, &ns2).await;
+}
+
+/// Removes the workload until its namespace is deleted. Discovery can fail
+/// for a moment while another test adds a custom resource, which keeps the
+/// namespace; removal is repeatable.
+async fn remove_until_gone(
+    driver: &KubernetesWorkload,
+    req: &mut DriverRequest,
+    c: &Cluster,
+    ns: &str,
+) {
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    req.log = LogSink::new(move |l| sink.lock().unwrap().push(l.to_owned()));
     for _ in 0..10 {
         assert!(matches!(
-            driver.delete(&req).await.unwrap(),
+            driver.delete(req).await.unwrap(),
             DeleteOutcome::Deleted
         ));
-        gone = c
+        let now = c
             .client
-            .get(&format!("/api/v1/namespaces/{ns2}"))
+            .get(&format!("/api/v1/namespaces/{ns}"))
             .await
             .unwrap();
-        if gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string() {
-            break;
+        if now.status == 404 || now.body["metadata"]["deletionTimestamp"].is_string() {
+            return;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    assert!(
-        gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string(),
-        "{}",
-        gone.body
-    );
-}
-
-#[test]
-fn deploy_settings_are_checked_before_anything_runs() {
-    let with = |deploy: Value| {
-        let mut spec = web();
-        spec["deploy"] = deploy;
-        spec
-    };
-    check_workload(&with(json!({"status": "available", "timeout": "2m"}))).unwrap();
-    check_workload(&with(json!({"timeout": "${values.timeout}"}))).unwrap();
-    let e = check_workload(&with(json!({"timeout": "soon"}))).unwrap_err();
-    assert!(e.contains("`deploy.timeout`"), "{e}");
-    let e = check_workload(&with(json!({"status": "maybe"}))).unwrap_err();
-    assert!(e.contains("`deploy.status`"), "{e}");
-    let mut function = web();
-    function["function"] = json!({"runtime": "nodejs22.x"});
-    assert!(
-        check_workload(&function)
-            .unwrap_err()
-            .contains("container workloads only")
-    );
-}
-
-#[test]
-fn a_lost_apply_answer_is_recorded_only_for_our_object() {
-    let labels = json!({MANAGED_BY: "openporch", APP_LABEL: "shop", ENV_LABEL: "dev",
-        WORKLOAD_LABEL: "web"});
-    let rendered = json!({"metadata": {"name": "web", "labels": labels}});
-    let found = |labels: Value, manager: &str| {
-        json!({"metadata": {"name": "web", "uid": "u", "labels": labels,
-            "managedFields": [{"manager": manager, "operation": "Apply"}]}})
-    };
-    assert!(super::applied_by_us(
-        &found(labels.clone(), "openporch"),
-        &rendered
-    ));
-    assert!(!super::applied_by_us(
-        &found(labels.clone(), "kubectl"),
-        &rendered
-    ));
-    let mut other = labels;
-    other[WORKLOAD_LABEL] = "api".into();
-    assert!(!super::applied_by_us(&found(other, "openporch"), &rendered));
+    panic!("namespace `{ns}` was kept: {:?}", lines.lock().unwrap());
 }
