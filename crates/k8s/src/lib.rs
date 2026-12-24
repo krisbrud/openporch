@@ -653,6 +653,15 @@ fn container(
                  must be read into `content` before deploying"
             ));
         };
+        // Kubernetes expands nothing in mounted files, so a pod reference
+        // would reach the container as literal text.
+        if file.no_expand != Some(true) && content.contains("${pod.") {
+            return err(format!(
+                "file `{target}` of container `{cname}` uses a `${{pod.*}}` reference, which \
+                 Kubernetes cannot expand inside a file; pass the pod field in a variable, or \
+                 set `noExpand: true` to keep the text as written"
+            ));
+        }
         let mode = match &file.mode {
             Some(m) => Some(
                 u32::from_str_radix(m.trim_start_matches("0o"), 8).map_err(|_| {
@@ -848,7 +857,7 @@ fn pod_field(path: &str, what: &str) -> Result<String, RenderError> {
     let ok = POD_FIELDS.contains(&path)
         || ["metadata.labels.", "metadata.annotations."]
             .iter()
-            .any(|p| path.strip_prefix(p).is_some_and(|k| !k.is_empty()));
+            .any(|p| path.strip_prefix(p).is_some_and(qualified_name));
     if !ok || path == "metadata.labels" {
         return err(format!(
             "{what} uses `${{pod.{path}}}`, which is not a pod field Kubernetes can reference; \

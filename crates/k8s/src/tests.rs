@@ -159,6 +159,14 @@ fn rendering_refuses_what_kubernetes_cannot_hold() {
             "not a pod field",
         ),
         (
+            json!({"containers": {"main": {"image": "nginx", "variables": {"L": "${pod.metadata.labels.bad?}"}}}}),
+            "not a pod field",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx", "files": {"/etc/x": {"content": "ip=${pod.status.podIP}"}}}}}),
+            "cannot expand inside a file",
+        ),
+        (
             json!({"containers": {"main": {"image": "nginx", "files": {"etc/x": {"content": "a"}}}}}),
             "absolute path",
         ),
@@ -186,6 +194,10 @@ fn rendering_refuses_what_kubernetes_cannot_hold() {
         let e = render(&input(&spec, &[])).unwrap_err();
         assert!(e.0.contains(expected), "{spec}: {e}");
     }
+    // Text kept as written may hold anything.
+    let spec = json!({"containers": {"main": {"image": "nginx", "files": {"/etc/x":
+        {"content": "ip=${pod.status.podIP}", "noExpand": true}}}}});
+    render(&input(&spec, &[])).unwrap();
     let spec = web(json!({}));
     let mut i = input(&spec, &[]);
     i.workload = "Web";
