@@ -56,6 +56,10 @@ struct Inventory {
     /// changed, removed once the new one is applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     moved_from: Option<Box<Inventory>>,
+    /// The ready pods (UIDs and restart counts) seen at the last observation;
+    /// the workload is ready once a later one sees the same.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ready_pods: String,
 }
 
 impl Inventory {
@@ -490,9 +494,11 @@ impl KubernetesWorkload {
                 wait,
                 hash_key: String::new(),
                 moved_from: moved.map(Box::new),
+                ready_pods: String::new(),
             },
         };
         inventory.hash_key = hash_key;
+        inventory.ready_pods.clear();
         inventory.ready_by = now() + timeout.as_secs();
         inventory.wait = wait;
         let mut applied = Vec::new();
@@ -650,12 +656,29 @@ impl KubernetesWorkload {
         if state == DeploymentState::Ready {
             // The Deployment's status lags its pods: a container that exits
             // right after starting is counted available until it is updated.
+            // So every pod must be running and ready, and stay so, with the
+            // same restart counts, from one observation to the next.
             let res = client.get(&pods_path(&inventory, &d)).await?;
             if res.status != 200 {
                 return Err(answer(&client, "listing the workload's pods", &res));
             }
-            if let Some(reason) = unready_pod(&res.body) {
-                state = DeploymentState::Progressing(reason);
+            match ready_pods(&res.body) {
+                Err(reason) => state = DeploymentState::Progressing(reason),
+                Ok(seen) if seen == inventory.ready_pods => {}
+                Ok(seen) => {
+                    if now() > inventory.ready_by + 2 * POLL.as_secs() {
+                        state = DeploymentState::Progressing(
+                            "its pods did not stay ready between two checks".into(),
+                        );
+                    } else {
+                        let mut confirming = inventory.clone();
+                        confirming.ready_pods = seen;
+                        return Ok(Observation::InProgress {
+                            poll_after: POLL,
+                            cookie: Some(write_cookie(&confirming)?),
+                        });
+                    }
+                }
             }
         }
         match state {
@@ -955,30 +978,44 @@ fn pods_path(inventory: &Inventory, deployment: &Value) -> String {
     )
 }
 
-/// Why a pod of the workload that is not being deleted is not ready, if one
-/// is not.
-fn unready_pod(pods: &Value) -> Option<String> {
-    pods["items"]
+/// The workload's pods that are not being deleted, as UIDs with restart
+/// counts, when all of their containers run and are ready; otherwise why one
+/// is not ready.
+fn ready_pods(pods: &Value) -> Result<String, String> {
+    let mut seen = Vec::new();
+    for p in pods["items"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|p| p["metadata"]["deletionTimestamp"].is_null())
-        .find_map(|p| {
-            let statuses = p["status"]["containerStatuses"].as_array();
-            let ready = statuses.is_some_and(|cs| {
-                !cs.is_empty()
-                    && cs
-                        .iter()
-                        .all(|c| c["ready"] == true && c["state"]["running"].is_object())
+    {
+        let statuses = p["status"]["containerStatuses"].as_array();
+        let ready = statuses.is_some_and(|cs| {
+            !cs.is_empty()
+                && cs
+                    .iter()
+                    .all(|c| c["ready"] == true && c["state"]["running"].is_object())
+        });
+        let name = p["metadata"]["name"].as_str().unwrap_or("?");
+        if !ready {
+            return Err(match pod_status(p) {
+                Some(status) => format!("pod `{name}` is not ready: {status}"),
+                None => format!("pod `{name}` is not ready"),
             });
-            (!ready).then(|| {
-                let name = p["metadata"]["name"].as_str().unwrap_or("?");
-                match pod_status(p) {
-                    Some(status) => format!("pod `{name}` is not ready: {status}"),
-                    None => format!("pod `{name}` is not ready"),
-                }
-            })
-        })
+        }
+        let restarts: Vec<String> = statuses
+            .into_iter()
+            .flatten()
+            .map(|c| c["restartCount"].as_i64().unwrap_or(0).to_string())
+            .collect();
+        seen.push(format!(
+            "{}:{}",
+            p["metadata"]["uid"].as_str().unwrap_or(name),
+            restarts.join(",")
+        ));
+    }
+    seen.sort();
+    Ok(seen.join(" "))
 }
 
 fn pod_status(pod: &Value) -> Option<String> {

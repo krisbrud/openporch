@@ -79,9 +79,10 @@ service accounts cannot be requested.
 4. **Readiness.** With `deploy.status: available` (the default) a Deployment
    is ready once Kubernetes has observed the new generation and every desired
    replica is updated and available, and every pod it selects that is not
-   being deleted has all its containers running and ready (the Deployment's
-   status lags its pods, so a container that exits right after starting
-   would otherwise count), within `deploy.timeout` (default `5m`).
+   being deleted has all its containers running and ready, with the same
+   pods and restart counts at two checks in a row, within `deploy.timeout`
+   (default `5m`). The Deployment's status lags its pods, so a container that
+   exits right after starting would otherwise count as available.
    A Deployment that does not get there fails with the reason and the first
    pod's last status, such as `container main waiting: CrashLoopBackOff`.
    With `deploy.status: deploy`, and for a CronJob, the workload is ready once
