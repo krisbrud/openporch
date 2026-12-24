@@ -416,6 +416,11 @@ fn schedule_time_zones_are_iana_names() {
         let r = render(&input(&spec, &[])).unwrap();
         assert_eq!(r.objects[0]["spec"]["timeZone"], ok);
     }
+    // Without one, the schedule is UTC, not the controller manager's zone.
+    let spec = json!({"containers": {"main": {"image": "busybox"}},
+        "triggers": {"nightly": {"schedule": {"cron": "0 3 * * *"}}}});
+    let r = render(&input(&spec, &[])).unwrap();
+    assert_eq!(r.objects[0]["spec"]["timeZone"], "Etc/UTC");
     for bad in ["", "Europe//Oslo", "../etc/passwd", "Oslo time", "/UTC"] {
         let spec = nightly(bad);
         let e = render(&input(&spec, &[])).unwrap_err();

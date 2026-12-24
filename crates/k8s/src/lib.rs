@@ -521,9 +521,9 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
                 "suspend": false,
                 "jobTemplate": {"metadata": {"labels": labels}, "spec": {"template": template}},
             });
-            if let Some(tz) = timezone {
-                spec["timeZone"] = tz.into();
-            }
+            // Workload schedules are UTC unless they say otherwise; without
+            // a time zone Kubernetes would use the controller manager's.
+            spec["timeZone"] = timezone.as_deref().unwrap_or("Etc/UTC").into();
             objects.push(json!({
                 "apiVersion": "batch/v1", "kind": "CronJob", "metadata": metadata(name),
                 "spec": spec,
