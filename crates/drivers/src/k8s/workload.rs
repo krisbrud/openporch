@@ -646,7 +646,19 @@ impl KubernetesWorkload {
         let Some(d) = deployment.filter(|_| inventory.wait) else {
             return Ok(ready());
         };
-        match deployment_state(&d) {
+        let mut state = deployment_state(&d);
+        if state == DeploymentState::Ready {
+            // The Deployment's status lags its pods: a container that exits
+            // right after starting is counted available until it is updated.
+            let res = client.get(&pods_path(&inventory, &d)).await?;
+            if res.status != 200 {
+                return Err(answer(&client, "listing the workload's pods", &res));
+            }
+            if let Some(reason) = unready_pod(&res.body) {
+                state = DeploymentState::Progressing(reason);
+            }
+        }
+        match state {
             DeploymentState::Ready => Ok(ready()),
             DeploymentState::Stuck(reason) => Ok(Observation::Failed {
                 error: invalid(self.failure(&client, &inventory, &d, &reason).await),
@@ -681,21 +693,7 @@ impl KubernetesWorkload {
     ) -> String {
         let name = deployment["metadata"]["name"].as_str().unwrap_or_default();
         let mut message = format!("Deployment `{name}` {reason}");
-        let selector = deployment["spec"]["selector"]["matchLabels"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-        let path = format!(
-            "/api/v1/namespaces/{}/pods?labelSelector={}",
-            inventory.namespace,
-            encode(&selector)
-        );
-        if let Ok(res) = client.get(&path).await
+        if let Ok(res) = client.get(&pods_path(inventory, deployment)).await
             && let Some(pod) = res.body["items"].as_array().and_then(|p| p.first())
             && let Some(status) = pod_status(pod)
         {
@@ -939,6 +937,50 @@ fn deployment_state(d: &Value) -> DeploymentState {
 }
 
 /// A pod's last waiting or termination reason and message.
+/// The path listing the pods a Deployment selects.
+fn pods_path(inventory: &Inventory, deployment: &Value) -> String {
+    let selector = deployment["spec"]["selector"]["matchLabels"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    format!(
+        "/api/v1/namespaces/{}/pods?labelSelector={}",
+        inventory.namespace,
+        encode(&selector)
+    )
+}
+
+/// Why a pod of the workload that is not being deleted is not ready, if one
+/// is not.
+fn unready_pod(pods: &Value) -> Option<String> {
+    pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["metadata"]["deletionTimestamp"].is_null())
+        .find_map(|p| {
+            let statuses = p["status"]["containerStatuses"].as_array();
+            let ready = statuses.is_some_and(|cs| {
+                !cs.is_empty()
+                    && cs
+                        .iter()
+                        .all(|c| c["ready"] == true && c["state"]["running"].is_object())
+            });
+            (!ready).then(|| {
+                let name = p["metadata"]["name"].as_str().unwrap_or("?");
+                match pod_status(p) {
+                    Some(status) => format!("pod `{name}` is not ready: {status}"),
+                    None => format!("pod `{name}` is not ready"),
+                }
+            })
+        })
+}
+
 fn pod_status(pod: &Value) -> Option<String> {
     for c in pod["status"]["containerStatuses"]
         .as_array()

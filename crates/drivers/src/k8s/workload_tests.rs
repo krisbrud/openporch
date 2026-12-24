@@ -786,3 +786,27 @@ fn only_objects_nobody_in_the_namespace_owns_keep_it() {
         ["widgets `mine`", "pods `orphan`"]
     );
 }
+
+#[test]
+fn a_pod_whose_container_stopped_keeps_the_workload_from_being_ready() {
+    let running = json!({"metadata": {"name": "web-1"}, "status": {"containerStatuses": [
+        {"name": "main", "ready": true, "state": {"running": {}}}]}});
+    let leaving = json!({"metadata": {"name": "web-0", "deletionTimestamp": "now"},
+        "status": {"containerStatuses": [{"name": "main", "ready": false, "state": {"terminated": {}}}]}});
+    assert_eq!(
+        super::unready_pod(&json!({"items": [running.clone(), leaving]})),
+        None
+    );
+    let crashed = json!({"metadata": {"name": "web-2"}, "status": {"containerStatuses": [
+        {"name": "main", "ready": false,
+         "state": {"terminated": {"reason": "Error", "exitCode": 3}}}]}});
+    assert_eq!(
+        super::unready_pod(&json!({"items": [running, crashed]})).unwrap(),
+        "pod `web-2` is not ready: container `main` terminated: Error (exit code 3)"
+    );
+    let pending = json!({"metadata": {"name": "web-3"}, "status": {}});
+    assert_eq!(
+        super::unready_pod(&json!({"items": [pending]})).unwrap(),
+        "pod `web-3` is not ready"
+    );
+}
