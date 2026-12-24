@@ -181,6 +181,16 @@ impl KubeClient {
         })
     }
 
+    /// A message from the cluster, with the token removed in case the server
+    /// or a proxy in front of it echoes the request's credentials.
+    pub(crate) fn status_message(&self, body: &Value) -> String {
+        let message = message(body);
+        match &self.token {
+            Some(t) if !t.is_empty() => message.replace(t.as_str(), "[REDACTED]"),
+            _ => message,
+        }
+    }
+
     /// The API server URL.
     pub fn server(&self) -> &str {
         &self.server
@@ -246,14 +256,14 @@ impl KubeClient {
             403 => Err(invalid(format!(
                 "the cluster at {} accepted the credentials but refused API discovery (HTTP 403): {}",
                 self.server,
-                message(&res.body)
+                self.status_message(&res.body)
             ))),
             429 | 500..=599 => Err(DriverError::Transient {
                 message: format!(
                     "the cluster at {} answered HTTP {}: {}",
                     self.server,
                     res.status,
-                    message(&res.body)
+                    self.status_message(&res.body)
                 ),
                 retry_after: None,
             }),

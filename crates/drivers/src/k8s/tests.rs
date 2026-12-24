@@ -488,3 +488,15 @@ async fn real_static_cluster() {
         assert!(outputs.secrets.expose().contains_key("client_key"));
     }
 }
+
+#[test]
+fn cluster_messages_never_echo_the_token() {
+    let access = ClusterAccess {
+        server: "https://c.example".into(),
+        ca_data: Some(CA.into()),
+        auth: ClusterAuth::Token("secret-token".into()),
+    };
+    let client = KubeClient::new(&access).unwrap();
+    let message = client.status_message(&json!({"message": "bad header: Bearer secret-token"}));
+    assert_eq!(message, "bad header: Bearer [REDACTED]");
+}
