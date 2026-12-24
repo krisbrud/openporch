@@ -223,6 +223,32 @@ pub(crate) fn check_definition(
             return Err(format!("`{ID}` needs the input `{key}`"));
         }
     }
+    // Values that are placeholders are checked once resolved; the rest now,
+    // with the rules provisioning applies.
+    let placeholder = |v: &Value| v.as_str().is_some_and(|s| s.contains("${"));
+    for (key, value) in values {
+        if placeholder(value) {
+            continue;
+        }
+        let ok = match key.as_str() {
+            "server" => value.as_str().is_some_and(|s| !s.is_empty()),
+            "namespace" => value.as_str().is_some_and(dns_label),
+            "cluster" | "ca_data" => value.is_null() || value.is_string(),
+            "adopt_namespace" => value.is_null() || value.is_boolean(),
+            _ => true,
+        };
+        if !ok {
+            return Err(match key.as_str() {
+                "server" => format!("`{ID}` input `server` must be the API server's URL"),
+                "namespace" => format!(
+                    "`{ID}` input `namespace` must be a Kubernetes namespace name: lowercase \
+                     letters, digits and `-`, up to 63 characters"
+                ),
+                "adopt_namespace" => "`adopt_namespace` must be true or false".to_owned(),
+                _ => format!("`{ID}` input `{key}` must be a string"),
+            });
+        }
+    }
     let stand_ins = secrets
         .keys()
         .map(|k| (k.clone(), Value::from("stand-in")))
@@ -673,6 +699,17 @@ impl KubernetesWorkload {
             }
         }
         if present == 0 {
+            // A namespace whose create answer was lost exists though nothing
+            // records it but its ID: not absent, so a deletion removes it.
+            if let Some(ns) = self.pending_namespace(&client, &inventory).await? {
+                return Ok(Observation::Failed {
+                    error: invalid(format!(
+                        "namespace `{}` was created but nothing was applied in it; deploy again \
+                         to apply the workload, or remove it to delete the namespace",
+                        ns.namespace
+                    )),
+                });
+            }
             return Ok(Observation::Absent {
                 cookie: req.cookie.clone(),
             });
@@ -798,7 +835,43 @@ impl KubernetesWorkload {
             return Ok(DeleteOutcome::Deleted);
         };
         self.remove_inventory(&client, req, &inventory).await?;
+        // A namespace whose create answer was lost is not in the inventory.
+        if let Some(pending) = self.pending_namespace(&client, &inventory).await?
+            && (pending.namespace != inventory.namespace || inventory.namespace_uid.is_empty())
+        {
+            self.delete_namespace(&client, req, &pending).await?;
+        }
         Ok(DeleteOutcome::Deleted)
+    }
+
+    /// The namespace `inventory` records a create request for, as an
+    /// inventory owning it, when it exists with that request's ID.
+    async fn pending_namespace(
+        &self,
+        client: &KubeClient,
+        inventory: &Inventory,
+    ) -> Result<Option<Inventory>, DriverError> {
+        let Some((ns, id)) = &inventory.creating else {
+            return Ok(None);
+        };
+        let res = client.get(&format!("/api/v1/namespaces/{ns}")).await?;
+        match res.status {
+            200 if res.body["metadata"]["annotations"][CREATE_ID] == id.as_str()
+                && res.body["metadata"]["deletionTimestamp"].is_null() =>
+            {
+                Ok(Some(Inventory {
+                    namespace: ns.clone(),
+                    namespace_uid: res.body["metadata"]["uid"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    namespace_owned: true,
+                    ..Default::default()
+                }))
+            }
+            200 | 404 => Ok(None),
+            _ => Err(answer(client, &format!("reading namespace `{ns}`"), &res)),
+        }
     }
 
     /// Deletes what `inventory` records, and its namespace when openporch

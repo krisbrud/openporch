@@ -293,6 +293,34 @@ fn definitions_are_checked_when_written() {
     )
     .unwrap_err();
     assert!(e.contains("unknown"), "{e}");
+    // Values that are not placeholders are checked as provisioning would.
+    for (values, expected) in [
+        (json!({"server": null, "namespace": "a"}), "`server`"),
+        (json!({"server": "x", "namespace": 5}), "`namespace`"),
+        (
+            json!({"server": "x", "namespace": "Not_A_Name"}),
+            "`namespace`",
+        ),
+        (
+            json!({"server": "x", "namespace": "a", "adopt_namespace": "yes"}),
+            "true or false",
+        ),
+        (
+            json!({"server": "x", "namespace": "a", "ca_data": 1}),
+            "`ca_data`",
+        ),
+    ] {
+        let e = check_definition(&object(values.clone()), &token).unwrap_err();
+        assert!(e.contains(expected), "{values}: {e}");
+    }
+    check_definition(
+        &object(
+            json!({"server": "https://k", "namespace": "shop-${context.env.id}",
+            "adopt_namespace": true}),
+        ),
+        &token,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -864,6 +892,13 @@ async fn real_lost_namespace_answer() {
     let e = deploy(&driver, &mut req).await.unwrap_err();
     assert!(e.to_string().contains("adopt_namespace: true"), "{e}");
     req.cookie = Some(write_cookie(&pending("abc123")).unwrap());
+    // Observed, the namespace is there but nothing was applied in it.
+    match driver.get(&req).await.unwrap() {
+        Observation::Failed { error } => {
+            assert!(error.to_string().contains("nothing was applied"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
     deploy(&driver, &mut req).await.unwrap();
     let inv: Inventory = serde_json::from_str(&req.cookie.as_ref().unwrap().data).unwrap();
     assert!(inv.namespace_owned);
@@ -878,6 +913,53 @@ async fn real_lost_namespace_answer() {
         .get(&format!("/api/v1/namespaces/{ns}"))
         .await
         .unwrap();
+    assert!(
+        gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string(),
+        "{}",
+        gone.body
+    );
+
+    // Removed before any retry, the namespace goes too.
+    let ns2 = unique("porch-lost");
+    let made = c
+        .client
+        .create(
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns2,
+                "annotations": {CREATE_ID: "def456"}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(made.status, 201);
+    let mut values = c.values.clone();
+    values["namespace"] = ns2.clone().into();
+    let mut req = request("web", web(), values, c.secrets.clone());
+    req.cookie = Some(
+        write_cookie(&Inventory {
+            namespace: ns2.clone(),
+            creating: Some((ns2.clone(), "def456".into())),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    // Discovery can fail for a moment while another test adds a custom
+    // resource, which keeps the namespace; removal is repeatable.
+    let mut gone = c.client.get("/version").await.unwrap();
+    for _ in 0..10 {
+        assert!(matches!(
+            driver.delete(&req).await.unwrap(),
+            DeleteOutcome::Deleted
+        ));
+        gone = c
+            .client
+            .get(&format!("/api/v1/namespaces/{ns2}"))
+            .await
+            .unwrap();
+        if gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     assert!(
         gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string(),
         "{}",
