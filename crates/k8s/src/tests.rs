@@ -12,6 +12,7 @@ fn input<'a>(spec: &'a Value, secret_paths: &'a [Vec<String>]) -> Input<'a> {
         spec,
         secret_paths,
         patches: &[],
+        hash_key: b"test-key",
     }
 }
 
@@ -284,6 +285,13 @@ fn rendering_is_deterministic_and_restarts_pods_only_for_changed_configuration()
     assert_eq!(hash(&spec, Some("d1")), hash(&spec, Some("d2")));
     let changed = json!({"containers": {"main": {"image": "nginx", "variables": {"P": "b"}}}});
     assert_ne!(hash(&spec, None), hash(&changed, None));
+    // The hash is keyed: without the key, it is no plain digest of the secret.
+    let mut other_key = input(&spec, &paths);
+    other_key.hash_key = b"other-key";
+    assert_ne!(
+        render(&other_key).unwrap().objects[1]["spec"]["template"],
+        hash(&spec, None)
+    );
 }
 
 #[test]

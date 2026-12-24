@@ -41,7 +41,7 @@ spec:
         openporch.dev/env: dev
         openporch.dev/workload: web
       annotations:
-        openporch.dev/config-hash: bade0820ae9a9f398f415a664d91bc4b
+        openporch.dev/config-hash: 2659d0547e67972b09835f9e5f5557a2
     spec:
       containers:
       - name: main

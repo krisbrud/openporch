@@ -107,6 +107,10 @@ pub struct Input<'a> {
     pub secret_paths: &'a [Vec<String>],
     /// Fragments from resources to merge into the pod template.
     pub patches: &'a [PodPatch],
+    /// A secret, random key for the pod template's configuration hash, kept
+    /// by the caller so the hash stays the same while nothing changes. Keyed,
+    /// the hash in pod metadata does not let anyone test guesses of a secret.
+    pub hash_key: &'a [u8],
 }
 
 impl fmt::Debug for Input<'_> {
@@ -416,7 +420,7 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
         .map(|(k, v)| (k.clone(), v.clone().into()))
         .collect();
     if !data.is_empty() {
-        pod_annotations.insert(CONFIG_HASH.into(), data.hash().into());
+        pod_annotations.insert(CONFIG_HASH.into(), data.hash(input.hash_key).into());
     }
     let mut pod_labels = labels.clone();
     for (k, v) in &target.pod.labels {
@@ -545,22 +549,26 @@ impl Data {
         self.secret.is_empty() && self.config_files.is_empty()
     }
 
-    /// A hash over every key and value, so the pod template changes when
-    /// any of them does.
-    fn hash(&self) -> String {
-        let mut h = Sha256::new();
+    /// A keyed hash (HMAC-SHA256) over every key and value, so the pod
+    /// template changes when any of them does.
+    fn hash(&self, key: &[u8]) -> String {
+        let mut h =
+            ring::hmac::Context::with_key(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key));
         for (section, map) in [("secret", &self.secret), ("config", &self.config_files)] {
             for (k, v) in map {
                 h.update(section.as_bytes());
-                h.update([0]);
+                h.update(&[0]);
                 h.update(k.as_bytes());
-                h.update([0]);
+                h.update(&[0]);
                 h.update(v.as_str().unwrap_or_default().as_bytes());
-                h.update([0]);
+                h.update(&[0]);
             }
         }
-        let digest = h.finalize();
-        digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+        let digest = h.sign();
+        digest.as_ref()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 }
 

@@ -58,6 +58,7 @@ fn golden_files_are_current() {
             spec: &case.spec,
             secret_paths: &case.secret_paths,
             patches: &patches,
+            hash_key: b"golden-key",
         })
         .unwrap_or_else(|e| panic!("{case_name}: {e}"));
         let mut text = String::new();

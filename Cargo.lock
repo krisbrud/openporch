@@ -2115,6 +2115,7 @@ dependencies = [
  "base64 0.22.1",
  "indexmap",
  "openporch-core",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",

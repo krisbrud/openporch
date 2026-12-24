@@ -59,7 +59,7 @@ spec:
         tier: backend
       annotations:
         billing-code: X
-        openporch.dev/config-hash: 6cfd5b1e4ee91ea67671af3aff1a8b48
+        openporch.dev/config-hash: d0ad4de50ad72db5de3264d706dec7db
     spec:
       containers:
       - name: api
