@@ -170,7 +170,7 @@ none is open.
 | Inputs become resolvable later | covered | `crates/server/src/tests/plans.rs::a_replacement_found_while_running_needs_a_permit_for_that_plan` (the database's driver input is a DNS resource's output; the DNS resource finishes first and stays tracked with the failed attempt, the database is not mutated, and a permit issued from the next preview lets a new attempt apply the plan) |
 | Protected environment | covered | `crates/server/src/tests/plans.rs::destructive_permits_in_a_protected_environment_need_an_administrator` |
 | Pre-existing namespace | deferred | Kubernetes namespaces, group 9 |
-| Developer requests host access | deferred | Kubernetes target fragments, group 9 (task 9.2) |
+| Developer requests host access | deferred | `target.kubernetes` has no field for privileged pods, host mounts or service accounts, and unknown fields are refused (`crates/k8s/src/tests.rs::target_fragments_are_validated`); refusing before a deployment waits on the driver, task 9.3 |
 | File escapes the run directory | covered | `crates/drivers/src/opentofu/tests.rs::inputs_are_checked_before_anything_runs`, `crates/drivers/src/opentofu/tests.rs::symlinks_cannot_lead_out_of_a_git_module` |
 | Dependency output reveals replacement | covered | `crates/server/src/tests/plans.rs::an_unknown_impact_permit_does_not_cover_a_replacement` (an `unknown`-impact permit bound to the attempt whose driver now plans a replacement is not used for it; the attempt fails and the replacement waits for a permit for that plan) |
 | Generation increments after acceptance | covered | `crates/store/src/sqlite_permits/tests.rs::a_bound_permit_authorizes_its_deployment_and_retries` |
@@ -232,9 +232,9 @@ none is open.
 | Cluster reference | deferred | Group 9 |
 | EKS cluster | covered | `crates/drivers/src/k8s/tests.rs::eks_clusters_are_described_with_the_account_and_get_a_token` (against a fake EKS API; the token itself: `crates/drivers/src/k8s/tests.rs::eks_tokens_match_known_vectors`). A real EKS cluster joins with `just e2e-eks` (task 9.5) |
 | Namespace per environment | deferred | Group 9 |
-| Function workload on Kubernetes | deferred | Group 9 |
-| Scheduled container | deferred | Group 9 |
-| Render a web workload | deferred | Group 9 |
+| Function workload on Kubernetes | deferred | The renderer's check refuses it (`crates/k8s/src/tests.rs::function_workloads_fail_preflight`); running that check before a deployment waits on the driver, task 9.3 |
+| Scheduled container | deferred | Rendering the CronJob is tested (`crates/k8s/tests/golden.rs::golden_files_are_current`, `crates/k8s/tests/golden/nightly.yaml`); applying it waits on task 9.3 |
+| Render a web workload | covered | `crates/k8s/tests/golden.rs::golden_files_are_current` renders `crates/k8s/tests/golden/web.input.yaml` to `crates/k8s/tests/golden/web.yaml`: a Deployment whose env holds the plain value and a `secretKeyRef`, the Secret, and Service `web` from 80 to 8080 |
 | Service account injection | deferred | Group 9 |
 | Crash-looping container | deferred | Group 9 |
 | Remove a workload | deferred | Group 9 |
@@ -366,7 +366,7 @@ none is open.
 | Scenario | Status | Verified by |
 |---|---|---|
 | Workload with a database | covered | `crates/core/src/graph/tests.rs::workload_with_a_database` |
-| Kubernetes workload definition adds cluster nodes | deferred | Group 9 (a graph-level test already exists: `crates/core/src/graph/tests.rs::kubernetes_workload_definition_adds_cluster_nodes`) |
+| Kubernetes workload definition adds cluster nodes | covered | `crates/core/src/graph/tests.rs::kubernetes_workload_definition_adds_cluster_nodes`, and without a reference no cluster nodes: `crates/core/src/graph/tests.rs::cluster_definitions_stay_out_of_graphs_that_do_not_reference_them` |
 | Cycle | covered | `crates/core/src/graph/tests.rs::cycle_is_reported` |
 | Shared DNS per environment | covered | `crates/server/src/tests/e2e.rs::a_shared_dns_name_is_its_own_resource_in_each_environment` |
 | Inherit ID | covered | `crates/core/src/graph/tests.rs::workload_with_a_database`, `crates/core/src/placeholder.rs::resource_outputs_inherit_class_and_id` |
@@ -423,7 +423,7 @@ none is open.
 | Shared resource | covered | `crates/core/src/graph/tests.rs::shared_resource_is_one_node`, `crates/core/src/workload/tests.rs::private_and_shared_dependencies` |
 | Connection string | covered | `crates/core/src/workload/tests.rs::connection_string_is_translated_and_marked_secret` |
 | Unknown output | covered | `crates/core/src/workload/tests.rs::unknown_output_is_rejected` |
-| Pod annotation | deferred | Kubernetes driver rendering, group 9 |
+| Pod annotation | covered | `crates/k8s/tests/golden.rs::golden_files_are_current` (`crates/k8s/tests/golden/full.yaml` carries `billing-code: X` on the pod template) |
 | Lambda class | covered | `crates/engine/src/planner/tests/workloads.rs::a_lambda_class_workload_gets_its_resolved_document` |
 | No workload definition | covered | `crates/engine/src/planner/tests/workloads.rs::a_workload_without_a_definition_names_its_class_and_environment`, `crates/core/src/graph/tests.rs::no_workload_definition_names_workload_class_and_env` |
 | Resolved outputs without a runtime | covered | `crates/engine/src/planner/tests/workloads.rs::a_none_workload_stores_its_resolved_document` |
@@ -434,4 +434,4 @@ none is open.
 
 ## Totals
 
-274 scenarios: 245 covered, 10 manual, 19 deferred, 0 gaps.
+274 scenarios: 248 covered, 10 manual, 16 deferred, 0 gaps.

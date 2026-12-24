@@ -1,0 +1,80 @@
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: web
+  namespace: shop-dev
+  labels:
+    app.kubernetes.io/managed-by: openporch
+    openporch.dev/app: shop
+    openporch.dev/env: dev
+    openporch.dev/workload: web
+    openporch.dev/deployment: dep-1
+type: Opaque
+data:
+  main.env.DB_PASSWORD: czNjcmV0
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop-dev
+  labels:
+    app.kubernetes.io/managed-by: openporch
+    openporch.dev/app: shop
+    openporch.dev/env: dev
+    openporch.dev/workload: web
+    openporch.dev/deployment: dep-1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/managed-by: openporch
+      openporch.dev/app: shop
+      openporch.dev/env: dev
+      openporch.dev/workload: web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: openporch
+        openporch.dev/app: shop
+        openporch.dev/env: dev
+        openporch.dev/workload: web
+      annotations:
+        openporch.dev/config-hash: 2659d0547e67972b09835f9e5f5557a2
+    spec:
+      containers:
+      - name: main
+        image: nginx
+        env:
+        - name: DB_HOST
+          value: postgres.internal
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: web
+              key: main.env.DB_PASSWORD
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop-dev
+  labels:
+    app.kubernetes.io/managed-by: openporch
+    openporch.dev/app: shop
+    openporch.dev/env: dev
+    openporch.dev/workload: web
+    openporch.dev/deployment: dep-1
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/managed-by: openporch
+    openporch.dev/app: shop
+    openporch.dev/env: dev
+    openporch.dev/workload: web
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+    name: http

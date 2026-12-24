@@ -1,0 +1,13 @@
+# The `Scheduled container` scenario: one schedule and nothing serving HTTP.
+app: shop
+env: dev
+workload: nightly
+namespace: shop-dev
+spec:
+  containers:
+    job:
+      image: registry.example/report:1.2
+      args: [--since, 24h]
+  triggers:
+    nightly: {schedule: {cron: "0 3 * * *", timezone: Europe/Oslo}}
+  deploy: {status: available, timeout: 5m}

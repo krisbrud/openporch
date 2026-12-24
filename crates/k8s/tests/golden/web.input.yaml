@@ -1,0 +1,22 @@
+# The `Render a web workload` scenario: a plain and a secret variable and port
+# 80 -> 8080.
+app: shop
+env: dev
+workload: web
+namespace: shop-dev
+deployment: dep-1
+secret_paths:
+  - [containers, main, variables, DB_PASSWORD]
+spec:
+  containers:
+    main:
+      image: nginx
+      variables:
+        DB_HOST: postgres.internal
+        DB_PASSWORD: s3cret
+  service:
+    ports:
+      http: {port: 80, targetPort: 8080}
+  triggers:
+    http: {http: {port: http}}
+  deploy: {status: available, timeout: 5m}

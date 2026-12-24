@@ -661,3 +661,53 @@ async fn a_secret_in_a_composite_string_stays_an_expression_until_the_executor()
         job.inputs.sources
     );
 }
+
+/// A container workload that reads its pod's IP.
+const POD_IP: &str = r#"
+apiVersion: openporch.dev/v1
+kind: Workload
+metadata: {name: web}
+containers:
+  web:
+    image: nginx
+    variables:
+      ADVERTISE: "http://${pod.status.podIP}:8080"
+"#;
+
+#[tokio::test]
+async fn pod_references_reach_only_the_kubernetes_driver() {
+    let f = Fixture::new().await;
+    let fake = Fake::with(&[]);
+    let deployment = f
+        .accept_set(
+            Some(POD_IP),
+            with_workloads(openporch_core::catalog::KUBERNETES_DRIVER),
+        )
+        .await
+        .unwrap();
+    let outcomes = planner(&f, &fake, fast()).run(deployment).await;
+    assert_eq!(outcomes[&d(WORKLOAD)], Outcome::Provisioned, "{outcomes:?}");
+    // The Kubernetes driver gets the reference as written, to render as a
+    // field reference.
+    let job = fake.job(WORKLOAD);
+    let Resolved::Value(inputs) = &job.inputs.resource else {
+        panic!("{:?}", job.inputs.resource);
+    };
+    assert_eq!(
+        inputs["spec"]["containers"]["web"]["variables"]["ADVERTISE"],
+        "http://${pod.status.podIP}:8080"
+    );
+
+    // Any other driver cannot use it.
+    let f = Fixture::new().await;
+    let fake = Fake::with(&[]);
+    let deployment = f
+        .accept_set(Some(POD_IP), with_workloads("openporch/none"))
+        .await
+        .unwrap();
+    let outcomes = planner(&f, &fake, fast()).run(deployment).await;
+    let Outcome::Failed(reason) = &outcomes[&d(WORKLOAD)] else {
+        panic!("{outcomes:?}")
+    };
+    assert!(reason.contains("pod.status.podIP"), "{reason}");
+}

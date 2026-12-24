@@ -1,0 +1,61 @@
+# Files, probes, resources, pod field references, a target fragment and
+# patches from resources.
+app: shop
+env: prod
+workload: api
+namespace: shop-prod
+deployment: dep-7
+secret_paths:
+  - [containers, api, files, /etc/api/token, content]
+  - [containers, api, variables, DATABASE_URL]
+patches:
+  - location: container
+    data:
+      env: [{name: AWS_REGION, value: eu-north-1}]
+      volumeMounts: [{name: tmp, mountPath: /tmp}]
+  - location: volume
+    data: {name: tmp, emptyDir: {}}
+spec:
+  annotations: {team: payments}
+  containers:
+    api:
+      image: registry.example/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      command: [/bin/api]
+      args: [--listen, "${pod.status.podIP}:8080", --literal, "$(NOT_A_VAR)"]
+      variables:
+        POD_NAME: "${pod.metadata.name}"
+        ADVERTISE: "http://${pod.status.podIP}:8080"
+        DATABASE_URL: postgres://api:pw@db.internal/api
+        GREETING: hello
+      files:
+        /etc/api/config.yaml:
+          content: "level: info\n"
+          mode: "0644"
+        /etc/api/token:
+          content: t0ken
+          mode: "0400"
+      resources:
+        limits: {cpu: "1", memory: 512Mi}
+        requests: {cpu: 250m, memory: 256Mi}
+      livenessProbe:
+        httpGet: {path: /healthz, port: 8080}
+      readinessProbe:
+        exec: {command: [/bin/api, check]}
+    sidecar:
+      image: registry.example/proxy:2
+  service:
+    ports:
+      http: {port: 80, targetPort: 8080}
+      metrics: {port: 9090, protocol: TCP}
+  deploy: {status: available, timeout: 10m}
+  target:
+    kubernetes:
+      replicas: 3
+      pod:
+        annotations: {billing-code: X}
+        labels: {tier: backend}
+        nodeSelector: {kubernetes.io/arch: arm64}
+      service:
+        type: LoadBalancer
+        annotations: {service.beta.kubernetes.io/aws-load-balancer-scheme: internal}
+    lambda: {memory: 1024}

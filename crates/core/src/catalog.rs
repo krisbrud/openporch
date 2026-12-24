@@ -283,6 +283,10 @@ pub const BUILTIN_DRIVERS: &[&str] = &[
     "openporch/k8s-cluster-eks",
 ];
 
+/// The built-in Kubernetes workload driver, the one driver that receives
+/// `${pod.<path>}` placeholders unresolved, to render as field references.
+pub const KUBERNETES_DRIVER: &str = "openporch/kubernetes";
+
 /// The driver namespace reserved for built-in drivers.
 pub const BUILTIN_DRIVER_NAMESPACE: &str = "openporch";
 

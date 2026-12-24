@@ -1,0 +1,39 @@
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: shop-dev
+  labels:
+    app.kubernetes.io/managed-by: openporch
+    openporch.dev/app: shop
+    openporch.dev/env: dev
+    openporch.dev/workload: nightly
+spec:
+  schedule: 0 3 * * *
+  concurrencyPolicy: Forbid
+  suspend: false
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: openporch
+        openporch.dev/app: shop
+        openporch.dev/env: dev
+        openporch.dev/workload: nightly
+    spec:
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/managed-by: openporch
+            openporch.dev/app: shop
+            openporch.dev/env: dev
+            openporch.dev/workload: nightly
+        spec:
+          containers:
+          - name: job
+            image: registry.example/report:1.2
+            args:
+            - --since
+            - 24h
+          restartPolicy: OnFailure
+  timeZone: Europe/Oslo
