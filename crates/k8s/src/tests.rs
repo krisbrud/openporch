@@ -339,3 +339,66 @@ fn long_or_odd_ids_get_hashed_label_values() {
     assert!(label(&long).as_str().unwrap().starts_with("h-"));
     assert!(label_value(label(&long).as_str().unwrap()));
 }
+
+#[test]
+fn secrets_outside_variables_and_files_are_refused() {
+    let spec =
+        web(json!({"target": {"kubernetes": {"pod": {"annotations": {"token": "hunter2"}}}}}));
+    let paths = [["target", "kubernetes", "pod", "annotations", "token"]
+        .map(String::from)
+        .to_vec()];
+    let e = render(&input(&spec, &paths)).unwrap_err();
+    assert!(
+        e.0.contains("`target.kubernetes.pod.annotations.token` resolves from a secret")
+            && !e.0.contains("hunter2"),
+        "{e}"
+    );
+}
+
+#[test]
+fn pod_patches_merge_into_the_pod_spec() {
+    let spec = web(json!({}));
+    let patches = [PodPatch {
+        location: "pod".into(),
+        data: json!({"serviceAccountName": "shop-dev-web"}),
+    }];
+    let mut i = input(&spec, &[]);
+    i.patches = &patches;
+    let r = render(&i).unwrap();
+    let d = r
+        .objects
+        .iter()
+        .find(|o| o["kind"] == "Deployment")
+        .unwrap();
+    assert_eq!(
+        d["spec"]["template"]["spec"]["serviceAccountName"],
+        "shop-dev-web"
+    );
+    assert_eq!(
+        d["spec"]["template"]["spec"]["containers"][0]["name"],
+        "main"
+    );
+}
+
+#[test]
+fn schedule_time_zones_are_iana_names() {
+    let nightly = |tz: &str| {
+        json!({"containers": {"main": {"image": "busybox"}},
+            "triggers": {"nightly": {"schedule": {"cron": "0 3 * * *", "timezone": tz}}}})
+    };
+    for ok in [
+        "UTC",
+        "Europe/Oslo",
+        "America/Argentina/Buenos_Aires",
+        "Etc/GMT+2",
+    ] {
+        let spec = nightly(ok);
+        let r = render(&input(&spec, &[])).unwrap();
+        assert_eq!(r.objects[0]["spec"]["timeZone"], ok);
+    }
+    for bad in ["", "Europe//Oslo", "../etc/passwd", "Oslo time", "/UTC"] {
+        let spec = nightly(bad);
+        let e = render(&input(&spec, &[])).unwrap_err();
+        assert!(e.0.contains("not an IANA time zone"), "{bad}: {e}");
+    }
+}

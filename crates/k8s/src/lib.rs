@@ -66,10 +66,12 @@ fn err<T>(message: impl Into<String>) -> Result<T, RenderError> {
 
 /// A manifest a resource in the graph returned, to merge into the workload's
 /// pod template: `container` data is merged into every container, `volume`
-/// data is added to the pod's volumes.
+/// data is added to the pod's volumes, and `pod` data is merged into the pod
+/// spec, such as a `serviceAccountName`. Resources are defined by
+/// administrators, so their patches are trusted like their definitions.
 #[derive(Clone, PartialEq)]
 pub struct PodPatch {
-    /// `container` or `volume`.
+    /// `container`, `volume` or `pod`.
     pub location: String,
     /// The fragment.
     pub data: Value,
@@ -263,6 +265,14 @@ fn shape(spec: &Spec) -> Result<Shape, RenderError> {
                     s.cron
                 ));
             }
+            if let Some(tz) = &s.timezone
+                && !time_zone(tz)
+            {
+                return err(format!(
+                    "schedule `{name}` has time zone `{tz}`, which is not an IANA time zone \
+                     name such as `Europe/Oslo` or `UTC`"
+                ));
+            }
             Ok(Shape::CronJob {
                 cron: s.cron.clone(),
                 timezone: s.timezone.clone(),
@@ -351,6 +361,24 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
             input.workload
         ));
     }
+    // Secrets reach the cluster only through the Secret: as variables and
+    // file content. Anywhere else they would be written in plain text.
+    for p in input.secret_paths {
+        let at: Vec<&str> = p.iter().map(String::as_str).collect();
+        let kept = matches!(
+            at.as_slice(),
+            ["containers", _, "variables", _]
+                | ["containers", _, "files", _, "content"]
+                | ["containers", _, "command" | "args", ..]
+        );
+        if !kept {
+            return err(format!(
+                "`{}` resolves from a secret; the Kubernetes driver passes secrets only as \
+                 container variables and file content, so it would be written in plain text",
+                at.join(".")
+            ));
+        }
+    }
     if let Some(at) = misplaced_pod_ref(input.spec, &mut Vec::new()) {
         return err(format!(
             "`{at}` uses a `${{pod.*}}` reference, which Kubernetes expands only in a \
@@ -402,8 +430,10 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
             "secret": {"secretName": name, "items": data.secret_items},
         }));
     }
+    let mut pod_patches = Vec::new();
     for patch in input.patches {
         match patch.location.as_str() {
+            "pod" => pod_patches.push(&patch.data),
             "container" => {
                 for c in &mut rendered_containers {
                     merge(c, &patch.data);
@@ -439,6 +469,10 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
     }
     if !target.pod.node_selector.is_empty() {
         pod_spec.insert("nodeSelector".into(), json!(target.pod.node_selector));
+    }
+    let mut pod_spec = Value::Object(pod_spec);
+    for patch in pod_patches {
+        merge(&mut pod_spec, patch);
     }
     let mut template = json!({"metadata": {"labels": pod_labels}, "spec": pod_spec});
     if !pod_annotations.is_empty() {
@@ -978,6 +1012,26 @@ fn misplaced_pod_ref(value: &Value, at: &mut Vec<String>) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// Whether `tz` has the shape of an IANA time zone name (`UTC`,
+/// `Europe/Oslo`, `America/Argentina/Buenos_Aires`, `Etc/GMT+2`). Which names
+/// exist depends on the cluster's time zone database, which the API server
+/// checks when the CronJob is applied.
+fn time_zone(tz: &str) -> bool {
+    !tz.is_empty()
+        && tz.len() <= 64
+        && !tz.starts_with('/')
+        && !tz.ends_with('/')
+        && tz.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.starts_with(|c: char| c.is_ascii_alphabetic())
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        })
 }
 
 /// Checks a cron expression the way Kubernetes' CronJob controller parses
