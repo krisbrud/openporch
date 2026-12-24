@@ -341,6 +341,12 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
             input.workload
         ));
     }
+    if let Some(at) = misplaced_pod_ref(input.spec, &mut Vec::new()) {
+        return err(format!(
+            "`{at}` uses a `${{pod.*}}` reference, which Kubernetes expands only in a \
+             container's `command`, `args` and `variables`"
+        ));
+    }
     let spec = parse(input.spec)?;
     let target = target(&spec)?;
     let shape = shape(&spec)?;
@@ -482,6 +488,11 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
             if !matches!(protocol.as_str(), "TCP" | "UDP") {
                 return err(format!(
                     "port `{pname}` has protocol `{protocol}`; use TCP or UDP"
+                ));
+            }
+            if p.port == 0 || p.target_port == Some(0) {
+                return err(format!(
+                    "port `{pname}` must have a `port` and `targetPort` from 1 to 65535"
                 ));
             }
             let mut port = json!({
@@ -916,6 +927,37 @@ fn label(s: &str) -> Value {
         let digest = Sha256::digest(s.as_bytes());
         let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         format!("h-{hex}").into()
+    }
+}
+
+/// The path of a string in `value` holding a `${pod.*}` reference where
+/// Kubernetes cannot expand it: anywhere but a container's `command`,
+/// `args`, `variables` and file `content`, whose checks explain more.
+fn misplaced_pod_ref(value: &Value, at: &mut Vec<String>) -> Option<String> {
+    match value {
+        Value::String(s) if s.contains("${pod.") => {
+            let p: Vec<&str> = at.iter().map(String::as_str).collect();
+            let allowed = matches!(
+                p.as_slice(),
+                ["containers", _, "command" | "args", ..]
+                    | ["containers", _, "variables", _]
+                    | ["containers", _, "files", _, "content"]
+            );
+            (!allowed).then(|| at.join("."))
+        }
+        Value::Object(m) => m.iter().find_map(|(k, v)| {
+            at.push(k.clone());
+            let found = misplaced_pod_ref(v, at);
+            at.pop();
+            found
+        }),
+        Value::Array(items) => items.iter().enumerate().find_map(|(i, v)| {
+            at.push(i.to_string());
+            let found = misplaced_pod_ref(v, at);
+            at.pop();
+            found
+        }),
+        _ => None,
     }
 }
 

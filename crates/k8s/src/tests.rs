@@ -159,6 +159,18 @@ fn rendering_refuses_what_kubernetes_cannot_hold() {
             "not a pod field",
         ),
         (
+            json!({"containers": {"main": {"image": "nginx:${pod.metadata.name}"}}}),
+            "`containers.main.image` uses a `${pod.*}` reference",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx"}}, "service": {"ports": {"http": {"port": 0}}}}),
+            "from 1 to 65535",
+        ),
+        (
+            json!({"containers": {"main": {"image": "nginx"}}, "service": {"ports": {"http": {"port": 80, "targetPort": 0}}}}),
+            "from 1 to 65535",
+        ),
+        (
             json!({"containers": {"main": {"image": "nginx", "variables": {"L": "${pod.metadata.labels.bad?}"}}}}),
             "not a pod field",
         ),
