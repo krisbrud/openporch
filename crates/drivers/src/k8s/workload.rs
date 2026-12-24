@@ -378,11 +378,29 @@ fn write_cookie(inventory: &Inventory) -> Result<Cookie, DriverError> {
 
 /// A failure for an unexpected answer to `what`.
 fn answer(client: &KubeClient, what: &str, res: &KubeResponse) -> DriverError {
-    let message = format!(
-        "{what} failed with HTTP {}: {}",
-        res.status,
+    answer_about(client, what, res, "")
+}
+
+/// [`answer`] for a request about an object of `kind_name`. The API
+/// server's message is left out for a Secret: a webhook or validation error
+/// can quote the request, whose data holds secret values in base64, which
+/// redaction does not recognize.
+fn answer_about(
+    client: &KubeClient,
+    what: &str,
+    res: &KubeResponse,
+    kind_name: &str,
+) -> DriverError {
+    let said = if kind_name == "Secret" {
+        format!(
+            "{} (the API server's message is left out, since the request carried secret \
+             values)",
+            res.body["reason"].as_str().unwrap_or("rejected")
+        )
+    } else {
         client.status_message(&res.body)
-    );
+    };
+    let message = format!("{what} failed with HTTP {}: {said}", res.status);
     match res.status {
         409 => DriverError::Invalid {
             code: None,
@@ -479,8 +497,9 @@ impl KubernetesWorkload {
                 Err(invalid(format!(
                     "namespace `{}` already exists and this workload has no record of creating \
                      it; set `adopt_namespace: true` in the workload definition to \
-                     deploy into it (an adopted namespace is never deleted), or choose another \
-                     namespace",
+                     deploy into it, or choose another namespace. If openporch stopped while \
+                     creating it (the server restarted mid-deploy), its record of that is lost: \
+                     adopt it, or delete it if it is empty and deploy again",
                     inputs.namespace
                 )))
             }
@@ -682,7 +701,12 @@ impl KubernetesWorkload {
                         }
                         _ => {
                             return Err(keep(
-                                answer(&client, &format!("creating {kind_name} `{name}`"), &res),
+                                answer_about(
+                                    &client,
+                                    &format!("creating {kind_name} `{name}`"),
+                                    &res,
+                                    kind_name,
+                                ),
                                 &inventory,
                             ));
                         }
@@ -748,10 +772,13 @@ impl KubernetesWorkload {
             };
             if !(200..300).contains(&res.status) {
                 let cookie = write_cookie(&inventory).ok();
-                return Err(
-                    answer(&client, &format!("applying {kind_name} `{name}`"), &res)
-                        .with_cookie(cookie),
-                );
+                return Err(answer_about(
+                    &client,
+                    &format!("applying {kind_name} `{name}`"),
+                    &res,
+                    kind_name,
+                )
+                .with_cookie(cookie));
             }
             let made = owned(&kind, kind_name, name, &res.body);
             inventory.record(made.clone());
@@ -815,19 +842,21 @@ impl KubernetesWorkload {
                 Some(res) if matches!(res.status, 409 | 422) => {
                     let again = client.get(path).await?;
                     if again.status != 200 || again.body["metadata"]["uid"] != uid {
-                        return Err(answer(
+                        return Err(answer_about(
                             client,
                             &format!("taking over the fields of {kind_name} `{name}`"),
                             &res,
+                            kind_name,
                         ));
                     }
                     object = again.body;
                 }
                 Some(res) if !(200..300).contains(&res.status) => {
-                    return Err(answer(
+                    return Err(answer_about(
                         client,
                         &format!("taking over the fields of {kind_name} `{name}`"),
                         &res,
+                        kind_name,
                     ));
                 }
                 _ => return Ok(()),
@@ -956,7 +985,15 @@ impl KubernetesWorkload {
             let desired = d["spec"]["replicas"].as_u64().unwrap_or(1);
             match ready_pods(&res.body, desired) {
                 Err(reason) => state = DeploymentState::Progressing(reason),
-                Ok(seen) if seen == inventory.ready_pods => {}
+                // Confirmed in time; a confirmation after the grace is late.
+                Ok(seen)
+                    if seen == inventory.ready_pods
+                        && now() <= inventory.ready_by + 2 * POLL.as_secs() => {}
+                Ok(seen) if seen == inventory.ready_pods => {
+                    state = DeploymentState::Progressing(
+                        "its pods were not confirmed ready before `deploy.timeout`".into(),
+                    );
+                }
                 Ok(seen) => {
                     if now() > inventory.ready_by + 2 * POLL.as_secs() {
                         state = DeploymentState::Progressing(

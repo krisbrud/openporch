@@ -398,6 +398,12 @@ pub(crate) fn check_server(server: &str) -> Result<(), DriverError> {
             server
         )));
     }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(format!(
+            "the cluster server `{server}` must have no query or fragment: openporch appends \
+             API paths to it"
+        )));
+    }
     if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
         return Err(invalid(format!(
             "the cluster server `{}` must name a host and no user",

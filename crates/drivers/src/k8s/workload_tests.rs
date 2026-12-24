@@ -1034,3 +1034,32 @@ async fn real_stopped_apply_is_removed() {
     assert_eq!(status(&c, &format!("{base}/configmaps/forged")).await, 200);
     c.client.delete(&base, None).await.unwrap();
 }
+
+#[test]
+fn a_rejected_secret_keeps_the_api_servers_message_out() {
+    let client = KubeClient::new(&ClusterAccess {
+        server: "https://127.0.0.1:1".into(),
+        ca_data: None,
+        auth: super::super::ClusterAuth::Token("t".into()),
+    })
+    .unwrap();
+    let res = KubeResponse {
+        status: 422,
+        body: json!({"kind": "Status", "reason": "Invalid",
+            "message": "denied: data.DB_PASSWORD=czNjcmV0LXZhbHVl"}),
+    };
+    let e = answer_about(&client, "applying Secret `web`", &res, "Secret").to_string();
+    assert!(!e.contains("czNjcmV0"), "{e}");
+    assert!(e.contains("HTTP 422") && e.contains("Invalid"), "{e}");
+    let e = answer_about(&client, "applying Service `web`", &res, "Service").to_string();
+    assert!(e.contains("denied"), "{e}");
+}
+
+#[test]
+fn a_cluster_server_with_a_query_or_fragment_is_refused() {
+    for bad in ["https://k?tenant=x", "https://k#a"] {
+        let e = super::super::client::check_server(bad).unwrap_err();
+        assert!(e.to_string().contains("query or fragment"), "{bad}: {e}");
+    }
+    super::super::client::check_server("https://k/proxy").unwrap();
+}
