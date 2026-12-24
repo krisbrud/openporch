@@ -34,7 +34,7 @@ use crate::cloud::{
 use crate::planner::{
     ArtifactCheck, ArtifactPin, DeprovisionJob, DestructiveAction, ExecFailure, Executor, ImagePin,
     JobContext, JobLog, Observation as Observing, Observed, PermitCheck, PermitRequest,
-    ProvisionJob, ProvisionResult, RedactingLog, RuntimeJob, SecretSource,
+    ProvisionJob, ProvisionResult, RedactingLog, SecretSource,
 };
 use crate::registry::{Lookup, OciImage, Reference, Registry, pinned_from_tag};
 
@@ -818,7 +818,14 @@ where
             mut req,
             timeout,
             target,
-        } = self.request(job, &job.inputs.sources, true, log).await?;
+        } = {
+            let fresh = self
+                .fresh_secrets(job, &job.inputs.sources, true, log)
+                .await;
+            let driver = self.driver(job, log).await?;
+            self.request_with(driver, job, &job.inputs.sources, true, &fresh, log)
+                .await?
+        };
         let plan = self.plan(driver.as_ref(), &req, timeout, false).await?;
         let changes = !matches!(plan, Plan::NoEffects);
         match plan {
@@ -896,41 +903,15 @@ where
     /// [`Executor::runtime`], with errors not yet redacted.
     async fn read_runtime(
         &self,
-        rj: RuntimeJob,
+        job: ProvisionJob,
         log: &mut RedactingLog,
     ) -> Result<Value, ExecFailure> {
-        let job = rj.job;
-        // Secret outputs read anew from the resources that made them; one
-        // that cannot be observed leaves its stored outputs in use.
-        let mut outputs: BTreeMap<(String, String), SecretValue> = BTreeMap::new();
-        for source in &rj.sources {
-            match self.current_secrets(source, log).await {
-                Ok(secrets) => {
-                    for (key, value) in secrets {
-                        outputs.insert((source.guresid.to_string(), key), value);
-                    }
-                }
-                Err(e) => log.warn(&format!(
-                    "`{}` could not be observed, so its stored secret outputs are used: {}",
-                    source.descriptor,
-                    e.message()
-                )),
-            }
-        }
         let sources = if job.inputs.sources.is_empty() {
             inferred_sources(&job)
         } else {
             job.inputs.sources.clone()
         };
-        let mut fresh = BTreeMap::new();
-        for (r, source) in &sources {
-            if let SecretSource::Output { guresid } = source
-                && let Some((_, key)) = r.reference.rsplit_once("/outputs/")
-                && let Some(value) = outputs.get(&(guresid.to_string(), key.to_owned()))
-            {
-                fresh.insert(r.clone(), value.clone());
-            }
-        }
+        let fresh = self.fresh_secrets(&job, &sources, true, log).await;
         let driver = self.driver(&job, log).await?;
         let Call {
             driver,
@@ -946,11 +927,57 @@ where
         Ok(redacted(status, log))
     }
 
+    /// The secret outputs that `job`'s inputs use and that the resources in
+    /// `job.observe` whose driver returns short-lived secrets have now, read
+    /// anew without changing or storing anything. A resource that cannot be
+    /// observed leaves its stored outputs in use, as do the others.
+    async fn fresh_secrets(
+        &self,
+        job: &ProvisionJob,
+        sources: &[(SecretRef, SecretSource)],
+        check_criteria: bool,
+        log: &mut RedactingLog,
+    ) -> BTreeMap<SecretRef, SecretValue> {
+        let mut outputs: BTreeMap<(String, String), SecretValue> = BTreeMap::new();
+        for source in &job.observe {
+            let short_lived = self
+                .drivers
+                .get(&source.driver_type)
+                .is_some_and(|d| d.short_lived_secrets());
+            if !short_lived {
+                continue;
+            }
+            match self.current_secrets(source, check_criteria, log).await {
+                Ok(secrets) => {
+                    for (key, value) in secrets {
+                        outputs.insert((source.guresid.to_string(), key), value);
+                    }
+                }
+                Err(e) => log.warn(&format!(
+                    "`{}` could not be observed, so its stored secret outputs are used: {}",
+                    source.descriptor,
+                    e.message()
+                )),
+            }
+        }
+        let mut fresh = BTreeMap::new();
+        for (r, source) in sources {
+            if let SecretSource::Output { guresid } = source
+                && let Some((_, key)) = r.reference.rsplit_once("/outputs/")
+                && let Some(value) = outputs.get(&(guresid.to_string(), key.to_owned()))
+            {
+                fresh.insert(r.clone(), value.clone());
+            }
+        }
+        fresh
+    }
+
     /// The secret outputs `job`'s resource has now, observed without
     /// changing or storing anything, by output name.
     async fn current_secrets(
         &self,
         job: &ProvisionJob,
+        check_criteria: bool,
         log: &mut RedactingLog,
     ) -> Result<BTreeMap<String, SecretValue>, ExecFailure> {
         let sources = if job.inputs.sources.is_empty() {
@@ -965,7 +992,7 @@ where
             timeout,
             ..
         } = self
-            .request_with(driver, job, &sources, true, &BTreeMap::new(), log)
+            .request_with(driver, job, &sources, check_criteria, &BTreeMap::new(), log)
             .await?;
         let observation = with_timeout(timeout, driver.get(&req))
             .await
@@ -1203,12 +1230,16 @@ where
         };
         // A deletion uses the definition as it was, whether or not it still
         // matches: the permit, checked by the planner, authorizes it.
+        let fresh = self.fresh_secrets(job, &sources, false, log).await;
+        let driver = self.driver(job, log).await?;
         let Call {
             driver,
             mut req,
             timeout,
             ..
-        } = self.request(job, &sources, false, log).await?;
+        } = self
+            .request_with(driver, job, &sources, false, &fresh, log)
+            .await?;
         match self.plan(driver.as_ref(), &req, timeout, true).await? {
             Plan::Actions {
                 fingerprint,
@@ -1313,9 +1344,9 @@ where
         Ok(())
     }
 
-    async fn runtime(&self, rj: RuntimeJob) -> Result<Value, ExecFailure> {
-        let mut log = rj.job.log.redacting();
-        let read = self.read_runtime(rj, &mut log).await;
+    async fn runtime(&self, job: ProvisionJob) -> Result<Value, ExecFailure> {
+        let mut log = job.log.redacting();
+        let read = self.read_runtime(job, &mut log).await;
         read.map_err(|f| log.failure(f))
     }
 

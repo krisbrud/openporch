@@ -519,6 +519,15 @@ pub trait Driver: Send + Sync + fmt::Debug {
         Box::pin(async { Ok(()) })
     }
 
+    /// Whether the secret outputs the driver returns expire soon, such as an
+    /// EKS token that lasts fifteen minutes. A resource that uses them gets
+    /// them read anew, by observing the resource that made them, before each
+    /// change, deletion and status read, rather than the ones stored when
+    /// that resource last provisioned.
+    fn short_lived_secrets(&self) -> bool {
+        false
+    }
+
     /// Reads, without changing anything, how the resource runs now, such as
     /// a workload's replicas and pods. Drivers with nothing running to
     /// report do not support it.

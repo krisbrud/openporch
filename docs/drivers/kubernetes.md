@@ -182,9 +182,10 @@ its desired `replicas` and its `updated`, `ready` and `available` ones, and
 each pod's `phase`, readiness, restarts and, when it is not ready, why; for a
 CronJob, its `schedule`, whether it is `suspended`, its `last_schedule` and
 `last_successful` times, how many Jobs are `active`, and its five most recent
-Jobs with their `outcome`. Before reading, the cluster resource is observed
-for a current token, so an EKS token that expired since the deployment is
-replaced for the read; nothing is stored.
+Jobs with their `outcome`. Before reading, as before every change and
+removal, the cluster resource is observed for a current token, so an EKS
+token that expired since the deployment is replaced for the call; nothing is
+stored (see [the EKS cluster driver](k8s-cluster.md#openporchk8s-cluster-eks)).
 
 ## Removal
 

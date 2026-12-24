@@ -377,6 +377,7 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
             output_schema,
             deadline: Instant::now() + OBSERVE_TIMEOUT,
             log: JobLog::discard(),
+            observe: Vec::new(),
         })
     }
 }

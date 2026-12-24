@@ -84,8 +84,13 @@ through an EKS access entry or the `aws-auth` config map.
 }
 ```
 
-A token is valid for about fifteen minutes, which covers the deployment that
-minted it. Observing the resource again mints a fresh one.
+A token is valid for about fifteen minutes. A deployment can take longer, such
+as when it creates a database before the workload, and a workload may be
+removed days later, so the token is never taken from storage: before a
+resource that uses it is changed, deleted or has its runtime status read, the
+cluster resource is observed, which mints a fresh token for that one call.
+Nothing is stored. Should the observation fail, the stored token is used and
+the resource's log says so.
 
 A cluster still being created is a temporary failure; a deleted or failed one
 fails the resource. `AWS_ENDPOINT_URL_EKS` or `AWS_ENDPOINT_URL` on the server

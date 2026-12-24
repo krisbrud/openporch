@@ -512,6 +512,10 @@ impl Driver for Eks {
         &self.info
     }
 
+    fn short_lived_secrets(&self) -> bool {
+        true
+    }
+
     fn plan<'a>(&'a self, req: &'a DriverRequest) -> DriverFuture<'a, Plan> {
         Box::pin(async move {
             Inputs::parse(req)?;

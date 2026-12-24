@@ -1,16 +1,16 @@
 //! Runtime status: how an environment's workloads run now, read live through
 //! their drivers.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use openporch_core::ids::{Descriptor, Guresid};
 use openporch_store::{ActiveResource, Store, StoreError};
 use serde_json::Value;
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use super::deprovision::Recorded;
-use super::{Executor, JobContext, JobLog, Planner, ProvisionJob, RuntimeJob, SecretSource};
+use super::{Executor, JobContext, JobLog, Planner, ProvisionJob, SecretSource};
 
 /// How long reading the status of all of an environment's workloads may
 /// take.
@@ -44,14 +44,13 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
             return Ok(Vec::new());
         };
         let active = self.store.active_resources(org, app, env).await?;
-        let by_guresid: BTreeMap<&str, &ActiveResource> =
-            active.iter().map(|r| (r.guresid.as_str(), r)).collect();
         // Each workload is read concurrently, a few at a time, and all
         // within one deadline, so an unreachable cluster cannot hold the
         // request for long.
         let deadline = Instant::now() + RUNTIME_TIMEOUT;
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENT_READS));
         let mut reads = tokio::task::JoinSet::new();
+        let mut tasks = std::collections::HashMap::new();
         let mut out = Vec::new();
         for r in &active {
             let workload =
@@ -67,40 +66,45 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
                 driver: r.driver_type.clone(),
                 status: Err("reading the status took too long".into()),
             });
-            let mut job = match job(org, app, env, &record.env_type, r, deadline) {
+            let mut job = match recorded_job(org, app, env, &record.env_type, r, deadline) {
                 Ok(job) => job,
                 Err(e) => {
                     out[n].status = Err(e);
                     continue;
                 }
             };
-            if job.inputs.sources.is_empty() {
-                job.inputs.sources = crate::executor::inferred_sources(&job);
-            }
             // The resources whose secret outputs it uses, such as its
             // cluster, are observed for current ones.
-            let mut sources: Vec<ProvisionJob> = Vec::new();
-            for (_, source) in &job.inputs.sources {
-                if let SecretSource::Output { guresid } = source
-                    && let Some(s) = by_guresid.get(guresid.as_str())
-                    && !sources.iter().any(|j| j.guresid == *guresid)
-                    && let Ok(j) = self::job(org, app, env, &record.env_type, s, deadline)
-                {
-                    sources.push(j);
-                }
-            }
+            job.observe = observed(&job, &active, |s| {
+                recorded_job(org, app, env, &record.env_type, s, deadline).ok()
+            });
             let executor = self.executor.clone();
             let slots = slots.clone();
-            reads.spawn(async move {
+            let read = async move {
                 let _slot = slots.acquire_owned().await;
-                let status = executor.runtime(RuntimeJob { job, sources }).await;
-                (n, status.map_err(|e| e.message().to_owned()))
-            });
+                executor
+                    .runtime(job)
+                    .await
+                    .map_err(|e| e.message().to_owned())
+            };
+            let id = reads.spawn(read.instrument(tracing::Span::current())).id();
+            tasks.insert(id, n);
         }
         let _ = tokio::time::timeout_at(deadline, async {
-            while let Some(done) = reads.join_next().await {
-                if let Ok((n, status)) = done {
-                    out[n].status = status;
+            while let Some(done) = reads.join_next_with_id().await {
+                match done {
+                    Ok((id, status)) => {
+                        if let Some(&n) = tasks.get(&id) {
+                            out[n].status = status;
+                        }
+                    }
+                    // A read that panicked is a failure, not a timeout.
+                    Err(e) if e.is_panic() => {
+                        if let Some(&n) = tasks.get(&e.id()) {
+                            out[n].status = Err("reading the status failed".into());
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         })
@@ -110,8 +114,33 @@ impl<S: Store + 'static, E: Executor> Planner<S, E> {
     }
 }
 
-/// The job to read `r` with: what it was last provisioned with.
-fn job(
+/// The jobs of the resources in `active` whose secret outputs `job`'s inputs
+/// use, each built by `build`, for the executor to observe.
+pub(super) fn observed(
+    job: &ProvisionJob,
+    active: &[ActiveResource],
+    build: impl Fn(&ActiveResource) -> Option<ProvisionJob>,
+) -> Vec<ProvisionJob> {
+    let sources = if job.inputs.sources.is_empty() {
+        crate::executor::inferred_sources(job)
+    } else {
+        job.inputs.sources.clone()
+    };
+    let mut out: Vec<ProvisionJob> = Vec::new();
+    for (_, source) in &sources {
+        if let SecretSource::Output { guresid } = source
+            && !out.iter().any(|j| j.guresid == *guresid)
+            && let Some(r) = active.iter().find(|r| r.guresid == guresid.as_str())
+            && let Some(j) = build(r)
+        {
+            out.push(j);
+        }
+    }
+    out
+}
+
+/// The job that reads or observes `r`: what it was last provisioned with.
+pub(super) fn recorded_job(
     org: &str,
     app: &str,
     env: &str,
@@ -151,5 +180,6 @@ fn job(
         output_schema: None,
         deadline,
         log: JobLog::discard(),
+        observe: Vec::new(),
     })
 }

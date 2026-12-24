@@ -439,7 +439,30 @@ impl<S: Store + 'static, E: Executor> DeleteRun<S, E> {
                 output_schema: None,
                 deadline: self.deadline,
                 log: log.clone(),
+                observe: Vec::new(),
             };
+            // The resources whose secret outputs it uses, such as its
+            // cluster, are still active: dependents are deleted first.
+            let mut job = job;
+            if !r.cleanup_pending
+                && let Ok(active) = self
+                    .store
+                    .active_resources(d.org.as_str(), d.app.as_str(), d.env.as_str())
+                    .await
+            {
+                let env_type = job.context.env_type.clone();
+                job.observe = super::runtime::observed(&job, &active, |s| {
+                    super::runtime::recorded_job(
+                        d.org.as_str(),
+                        d.app.as_str(),
+                        d.env.as_str(),
+                        env_type.as_str(),
+                        s,
+                        self.deadline,
+                    )
+                    .ok()
+                });
+            }
             // The driver deletes against what was retained, not the current
             // definition.
             let job = DeprovisionJob {
