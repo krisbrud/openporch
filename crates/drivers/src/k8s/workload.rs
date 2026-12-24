@@ -1318,7 +1318,7 @@ fn changes(rendered: &Rendered, previous: Option<&Inventory>, namespace: &str) -
 }
 
 /// The workload's outputs: where it runs and, with a Service, its in-cluster
-/// URL.
+/// host and, for a TCP port, URL.
 fn outputs(inputs: &Inputs, rendered: &Rendered, inventory: &Inventory) -> DriverOutputs {
     let mut values = Map::new();
     values.insert("namespace".into(), inventory.namespace.clone().into());
@@ -1327,16 +1327,18 @@ fn outputs(inputs: &Inputs, rendered: &Rendered, inventory: &Inventory) -> Drive
     }
     if let Some(svc) = rendered.objects.iter().find(|o| o["kind"] == "Service") {
         let name = svc["metadata"]["name"].as_str().unwrap_or_default();
-        if let Some(port) = svc["spec"]["ports"][0]["port"].as_u64() {
-            values.insert(
-                "url".into(),
-                format!(
-                    "http://{name}.{}.svc.cluster.local:{port}",
-                    inventory.namespace
-                )
-                .into(),
-            );
+        let host = format!("{name}.{}.svc.cluster.local", inventory.namespace);
+        // An HTTP URL only for a TCP port; a UDP or SCTP one gets the host.
+        let tcp = svc["spec"]["ports"].as_array().and_then(|ports| {
+            ports
+                .iter()
+                .find(|p| matches!(p["protocol"].as_str(), None | Some("TCP")))
+                .and_then(|p| p["port"].as_u64())
+        });
+        if let Some(port) = tcp {
+            values.insert("url".into(), format!("http://{host}:{port}").into());
         }
+        values.insert("host".into(), host.into());
     }
     let cluster = inputs.cluster.as_deref().unwrap_or(&inputs.access.server);
     DriverOutputs {

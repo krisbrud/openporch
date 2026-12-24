@@ -396,6 +396,19 @@ fn outputs_name_the_namespace_and_the_service_url() {
         out.footprint.external_ids,
         ["https://127.0.0.1:1/shop-dev/Deployment/web"]
     );
+    assert_eq!(out.values["host"], "web.shop-dev.svc.cluster.local");
+
+    // A UDP-only Service has a host but no HTTP URL.
+    let mut spec = web();
+    spec["service"] = json!({"ports": {"dns": {"port": 53, "protocol": "UDP"}}});
+    spec.as_object_mut().unwrap().remove("triggers");
+    let req = offline(spec);
+    let (rendered, _) = KubernetesWorkload::render(&req, "shop-dev", b"k")
+        .map(|(r, s, _)| (r, s))
+        .unwrap();
+    let out = outputs(&inputs, &rendered, &inv);
+    assert_eq!(out.values["host"], "web.shop-dev.svc.cluster.local");
+    assert!(out.values.get("url").is_none(), "{:?}", out.values);
 }
 
 // Against a real cluster: `just test-k8s` (scripts/test-k8s.sh) sets the

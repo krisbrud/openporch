@@ -109,7 +109,8 @@ openporch owns it, and the kind, name and UID of each applied object.
 | --- | --- |
 | `namespace` | The namespace |
 | `cluster` | The `cluster` input, when given |
-| `url` | With a Service: `http://<workload>.<namespace>.svc.cluster.local:<first port>` |
+| `host` | With a Service: `<workload>.<namespace>.svc.cluster.local` |
+| `url` | With a Service that has a TCP port: `http://<host>:<first TCP port>` |
 
 ## Removal
 
