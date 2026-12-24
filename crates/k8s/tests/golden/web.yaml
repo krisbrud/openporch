@@ -11,8 +11,8 @@ metadata:
     openporch.dev/workload: web
     openporch.dev/deployment: dep-1
 type: Opaque
-stringData:
-  main.env.DB_PASSWORD: s3cret
+data:
+  main.env.DB_PASSWORD: czNjcmV0
 ---
 apiVersion: apps/v1
 kind: Deployment

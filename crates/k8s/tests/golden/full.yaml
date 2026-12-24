@@ -11,9 +11,9 @@ metadata:
     openporch.dev/workload: api
     openporch.dev/deployment: dep-7
 type: Opaque
-stringData:
-  api.env.DATABASE_URL: postgres://api:pw@db.internal/api
-  api.file.1: t0ken
+data:
+  api.env.DATABASE_URL: cG9zdGdyZXM6Ly9hcGk6cHdAZGIuaW50ZXJuYWwvYXBp
+  api.file.1: dDBrZW4=
 ---
 apiVersion: v1
 kind: ConfigMap

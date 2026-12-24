@@ -115,9 +115,21 @@ fn target_fragments_are_validated() {
             "not supported",
         ),
         (json!({"replicas": -1}), "not valid"),
+        (
+            json!({"pod": {"nodeSelector": {"bad key!": "x"}}}),
+            "not a valid Kubernetes label key",
+        ),
+        (
+            json!({"pod": {"nodeSelector": {"kubernetes.io/arch": "not valid!"}}}),
+            "not a valid label value",
+        ),
     ] {
         refused_in_preflight(web(json!({"target": {"kubernetes": target}})), expected);
     }
+    preflight(&web(
+        json!({"target": {"kubernetes": {"pod": {"nodeSelector": {"kubernetes.io/arch": "arm64"}}}}}),
+    ))
+    .unwrap();
     // Other drivers' fragments are theirs.
     preflight(&web(json!({"target": {"lambda": {"anything": true}}}))).unwrap();
 }
@@ -208,6 +220,13 @@ fn secrets_stay_out_of_arguments_errors_and_debug() {
         "variables".into(),
         "P".into(),
     ]];
+    let mixed = json!({"containers": {"main": {"image": "nginx", "variables": {"P": "hunter2-${pod.metadata.name}"}}}});
+    let e = render(&input(&mixed, &paths)).unwrap_err();
+    assert!(
+        e.0.contains("combines a secret") && !e.0.contains("hunter2"),
+        "{e}"
+    );
+
     let i = input(&spec, &paths);
     let debug = format!("{i:?}");
     assert!(
@@ -216,7 +235,8 @@ fn secrets_stay_out_of_arguments_errors_and_debug() {
     );
     let r = render(&i).unwrap();
     assert_eq!(r.objects[0]["kind"], "Secret");
-    assert_eq!(r.objects[0]["stringData"]["main.env.P"], "hunter2");
+    // `aHVudGVyMg==` is `hunter2`.
+    assert_eq!(r.objects[0]["data"]["main.env.P"], "aHVudGVyMg==");
     let deployment = r.objects[1].to_string();
     assert!(!deployment.contains("hunter2"), "{deployment}");
     let debug = format!("{r:?}");

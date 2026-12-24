@@ -300,6 +300,20 @@ fn target(spec: &Spec) -> Result<Target, RenderError> {
             }
         }
     }
+    for (key, value) in &t.pod.node_selector {
+        if !qualified_name(key) {
+            return err(format!(
+                "`target.kubernetes.pod.nodeSelector` key `{key}` is not a valid Kubernetes label \
+                 key"
+            ));
+        }
+        if !label_value(value) {
+            return err(format!(
+                "`target.kubernetes.pod.nodeSelector.{key}` value `{value}` is not a valid label \
+                 value"
+            ));
+        }
+    }
     for (key, value) in &t.pod.labels {
         if !label_value(value) {
             return err(format!(
@@ -419,7 +433,9 @@ pub fn render(input: &Input<'_>) -> Result<Rendered, RenderError> {
     if !data.secret.is_empty() {
         objects.push(json!({
             "apiVersion": "v1", "kind": "Secret", "metadata": metadata(name),
-            "type": "Opaque", "stringData": data.secret,
+            // `data`, not `stringData`, which server-side apply cannot
+            // track field by field.
+            "type": "Opaque", "data": encoded(&data.secret),
         }));
     }
     if !data.config_files.is_empty() {
@@ -596,6 +612,15 @@ fn container(
             ));
         }
         if is_secret(&path(&["variables", var])) {
+            // A Secret's value reaches the container unexpanded, and putting
+            // it in the Deployment to expand would expose the secret.
+            if value.contains("${pod.") {
+                return err(format!(
+                    "variable `{var}` of container `{cname}` combines a secret with a \
+                     `${{pod.*}}` reference, which Kubernetes cannot expand inside a Secret; \
+                     pass the pod field in a variable of its own"
+                ));
+            }
             let key = data_key(cname, "env", var, data.secret.len());
             data.secret.insert(key.clone(), value.clone().into());
             env.push(json!({
@@ -883,6 +908,21 @@ fn label(s: &str) -> Value {
         let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         format!("h-{hex}").into()
     }
+}
+
+/// Secret data, base64-encoded as a Secret's `data` holds it.
+fn encoded(values: &Map<String, Value>) -> Map<String, Value> {
+    use base64::Engine as _;
+    values
+        .iter()
+        .map(|(k, v)| {
+            let raw = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+            (
+                k.clone(),
+                base64::engine::general_purpose::STANDARD.encode(raw).into(),
+            )
+        })
+        .collect()
 }
 
 fn label_value(s: &str) -> bool {
