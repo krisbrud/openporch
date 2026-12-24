@@ -311,9 +311,10 @@ const MAX_STAND_INS: usize = 32;
 
 /// Values to try for the `n`th placeholder that a render check stopped at:
 /// a name, a path, a quantity, a schedule, a time zone, a file mode, a
-/// number and a boolean. Names and paths
+/// number, a boolean, a port protocol and a probe scheme (every set of
+/// values rendering checks outside the Kubernetes fragment). Names and paths
 /// differ by `n`, so two placeholders never stand in as the same name.
-fn stand_ins(n: usize) -> [String; 8] {
+fn stand_ins(n: usize) -> [String; 10] {
     [
         format!("standin{n}"),
         format!("/standin{n}"),
@@ -323,6 +324,8 @@ fn stand_ins(n: usize) -> [String; 8] {
         "0644".to_owned(),
         format!("{}", 1000 + n),
         "true".to_owned(),
+        "TCP".to_owned(),
+        "HTTP".to_owned(),
     ]
 }
 

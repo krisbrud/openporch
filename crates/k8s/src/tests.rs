@@ -532,6 +532,12 @@ fn render_checks_run_before_placeholders_resolve() {
     bad["containers"]["second"] = json!({"image": "."});
     let e = preflight_unresolved(&bad).unwrap_err();
     assert!(e.0.contains("has no image"), "{e}");
+    // An enumerated value stands in as one of its values.
+    let e = preflight_unresolved(&web(json!({"service": {"ports": {
+        "a": {"port": 80, "protocol": "${values.protocol}"},
+        "b": {"port": 81, "protocol": "SCTP"}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("SCTP"), "{e}");
     // A placeholder in a key is never resolved, so its error stands.
     let e = preflight_unresolved(&json!({"containers": {"${values.name}": {"image": "nginx"}}}))
         .unwrap_err();
