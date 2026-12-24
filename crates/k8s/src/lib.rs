@@ -225,22 +225,20 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     if !unresolved(spec) {
         return preflight(spec).map(|_| ());
     }
-    if waits_on_placeholder::<Spec>(spec) {
-        return Ok(());
+    // What fails to parse only because of a placeholder is set aside, and
+    // the rest is still checked.
+    let Some(pruned) = without_placeholder_errors::<Spec>(spec) else {
+        return parse(spec).map(|_| ());
+    };
+    let mut spec = parse(&pruned)?;
+    if let Some(t) = spec.target.as_mut()
+        && let Some(fragment) = t.get_mut("kubernetes")
+    {
+        // Keys and values that come from placeholders are checked once
+        // resolved; the rest of the fragment now.
+        strip_placeholders(fragment);
     }
-    let spec = parse(spec)?;
-    if let Some(t) = &spec.target {
-        let t = Value::Object(t.clone());
-        let fragment = t.get("kubernetes").unwrap_or(&Value::Null);
-        if !unresolved(fragment) {
-            target(&spec)?;
-        } else if !waits_on_placeholder::<Target>(fragment) {
-            // The fragment's shape does not depend on its placeholders, but
-            // its values do: check only that it parses.
-            serde_json::from_value::<Target>(fragment.clone())
-                .map_err(|e| RenderError(format!("`target.kubernetes` is not valid: {e}")))?;
-        }
-    }
+    target(&spec)?;
     shape(&spec, false).map(|_| ())
 }
 
@@ -248,27 +246,103 @@ fn unresolved(v: &Value) -> bool {
     v.to_string().contains("${")
 }
 
-/// Whether `v` fails to parse as a `T` at a value holding a placeholder,
-/// which may parse once resolved (a number written as `${values.port}`).
-fn waits_on_placeholder<T: serde::de::DeserializeOwned>(v: &Value) -> bool {
-    let Err(e) = serde_path_to_error::deserialize::<_, T>(v.clone()) else {
-        return false;
+/// `v` without the values that keep it from parsing as a `T` only because
+/// they hold placeholders (a number written as `${values.port}`), or a
+/// required field such a removal left missing. `None` when it fails to
+/// parse for another reason.
+fn without_placeholder_errors<T: serde::de::DeserializeOwned>(v: &Value) -> Option<Value> {
+    let mut current = v.clone();
+    let mut removed: Vec<Vec<Step>> = Vec::new();
+    for _ in 0..256 {
+        let Err(e) = serde_path_to_error::deserialize::<_, T>(current.clone()) else {
+            return Some(current);
+        };
+        // The innermost value the error's path reaches.
+        let mut path = Vec::new();
+        let mut at = &current;
+        for segment in e.path().iter() {
+            let step = match segment {
+                serde_path_to_error::Segment::Map { key } => Step::Key(key.clone()),
+                serde_path_to_error::Segment::Seq { index } => Step::Index(*index),
+                _ => break,
+            };
+            match step.get(at) {
+                Some(n) => {
+                    at = n;
+                    path.push(step);
+                }
+                None => break,
+            }
+        }
+        let below_removed = removed.iter().any(|r| r.starts_with(&path));
+        if path.is_empty() || !(unresolved(at) || below_removed) {
+            return None;
+        }
+        remove_at(&mut current, &path);
+        removed.push(path);
+    }
+    None
+}
+
+/// One step of a path into a JSON document.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+impl Step {
+    fn get<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        match self {
+            Step::Key(k) => v.get(k),
+            Step::Index(i) => v.get(i),
+        }
+    }
+}
+
+fn remove_at(v: &mut Value, path: &[Step]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
     };
     let mut at = v;
-    for segment in e.path().iter() {
-        let next = match segment {
-            serde_path_to_error::Segment::Map { key } => at.get(key),
-            serde_path_to_error::Segment::Seq { index } => at.get(index),
-            _ => None,
+    for step in parents {
+        let next = match step {
+            Step::Key(k) => at.get_mut(k),
+            Step::Index(i) => at.get_mut(*i),
         };
         match next {
             Some(n) => at = n,
-            None => break,
+            None => return,
         }
     }
-    // The error is placed at the innermost value the path reaches; the
-    // document itself does not count.
-    !std::ptr::eq(at, v) && unresolved(at)
+    match (last, at) {
+        (Step::Key(k), Value::Object(m)) => {
+            m.remove(k);
+        }
+        (Step::Index(i), Value::Array(a)) if *i < a.len() => {
+            a.remove(*i);
+        }
+        _ => {}
+    }
+}
+
+/// Removes every map entry whose key or value holds a placeholder.
+fn strip_placeholders(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, v| !k.contains("${") && (v.is_object() || !unresolved(v)));
+            for v in m.values_mut() {
+                strip_placeholders(v);
+            }
+        }
+        Value::Array(a) => {
+            a.retain(|v| !unresolved(v) || v.is_object());
+            for v in a {
+                strip_placeholders(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 const NOT_VALID: &str = "the workload document is not valid";

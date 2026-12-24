@@ -62,8 +62,9 @@ service accounts cannot be requested.
 
 1. **Namespace.** A missing namespace is created with the openporch labels and
    its UID is recorded in the workload's cookie. An existing namespace is used
-   as is only when the cookie records its UID; labels are not proof, since
-   anyone can set them. Any other existing namespace is refused unless the
+   as is only when the cookie records its UID, or the random ID the create
+   request annotated it with (`openporch.dev/create-id`) when that request's
+   answer was lost; labels are not proof, since anyone can set them. Any other existing namespace is refused unless the
    definition sets `adopt_namespace: true`; an adopted namespace is recorded
    as not owned and is never deleted. Until namespaces become a shared
    resource (task 9.3 part 2), a second workload in the same namespace adopts

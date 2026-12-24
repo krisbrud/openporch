@@ -834,3 +834,53 @@ fn a_pod_whose_container_stopped_keeps_the_workload_from_being_ready() {
         "1 of 2 pods are running and ready"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs a Kubernetes cluster; run with `just test-k8s`"]
+async fn real_lost_namespace_answer() {
+    let ns = unique("porch-lost");
+    let c = cluster(&ns);
+    let driver = KubernetesWorkload::new();
+    // As if a create request's answer was lost: the namespace exists with
+    // the request's ID, and the error's cookie recorded that ID.
+    let created = c
+        .client
+        .create(
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": ns,
+                "annotations": {CREATE_ID: "abc123"}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status, 201);
+    let mut req = request("web", web(), c.values.clone(), c.secrets.clone());
+    let pending = |id: &str| Inventory {
+        namespace: ns.clone(),
+        creating: Some((ns.clone(), id.into())),
+        ..Default::default()
+    };
+    // Another ID is no proof.
+    req.cookie = Some(write_cookie(&pending("other")).unwrap());
+    let e = deploy(&driver, &mut req).await.unwrap_err();
+    assert!(e.to_string().contains("adopt_namespace: true"), "{e}");
+    req.cookie = Some(write_cookie(&pending("abc123")).unwrap());
+    deploy(&driver, &mut req).await.unwrap();
+    let inv: Inventory = serde_json::from_str(&req.cookie.as_ref().unwrap().data).unwrap();
+    assert!(inv.namespace_owned);
+    assert_eq!(inv.namespace_uid, created.body["metadata"]["uid"]);
+    assert_eq!(inv.creating, None);
+    assert!(matches!(
+        driver.delete(&req).await.unwrap(),
+        DeleteOutcome::Deleted
+    ));
+    let gone = c
+        .client
+        .get(&format!("/api/v1/namespaces/{ns}"))
+        .await
+        .unwrap();
+    assert!(
+        gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string(),
+        "{}",
+        gone.body
+    );
+}

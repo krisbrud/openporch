@@ -60,7 +60,15 @@ struct Inventory {
     /// the workload is ready once a later one sees the same.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     ready_pods: String,
+    /// A namespace this workload asked to create, and the random ID the
+    /// request annotated it with: when the answer was lost, the ID shows a
+    /// retry that the namespace it finds is the one it created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creating: Option<(String, String)>,
 }
+
+/// The annotation carrying [`Inventory::creating`]'s ID.
+const CREATE_ID: &str = "openporch.dev/create-id";
 
 impl Inventory {
     /// Records `object`, replacing an earlier record of the same object.
@@ -385,8 +393,16 @@ impl KubernetesWorkload {
                 {
                     return Ok((uid, p.namespace_owned));
                 }
-                // Only a recorded UID shows openporch created it; labels
+                // Only a recorded UID, or the ID a create request of ours
+                // annotated it with, shows openporch created it; labels
                 // anyone can set do not.
+                if let Some(p) = previous
+                    && let Some((ns, id)) = &p.creating
+                    && *ns == inputs.namespace
+                    && res.body["metadata"]["annotations"][CREATE_ID] == id.as_str()
+                {
+                    return Ok((uid, true));
+                }
                 if inputs.adopt_namespace {
                     req.log.line(&format!(
                         "adopting namespace `{}` (UID {uid}); openporch will never delete it",
@@ -403,15 +419,36 @@ impl KubernetesWorkload {
                 )))
             }
             404 => {
+                // A retry reuses the ID, so it recognises a namespace an
+                // earlier request created though its answer was lost.
+                let id = previous
+                    .and_then(|p| p.creating.as_ref())
+                    .filter(|(ns, _)| *ns == inputs.namespace)
+                    .map(|(_, id)| id.clone())
+                    .unwrap_or_else(|| {
+                        let bytes: [u8; 16] = rand::random();
+                        bytes.iter().map(|b| format!("{b:02x}")).collect()
+                    });
+                let pending = || {
+                    let mut inventory = previous.cloned().unwrap_or_else(|| Inventory {
+                        namespace: inputs.namespace.clone(),
+                        ..Default::default()
+                    });
+                    inventory.creating = Some((inputs.namespace.clone(), id.clone()));
+                    write_cookie(&inventory).ok()
+                };
                 let body = json!({
                     "apiVersion": "v1", "kind": "Namespace",
                     "metadata": {"name": inputs.namespace, "labels": {
                         MANAGED_BY: "openporch",
                         APP_LABEL: req.context.app,
                         ENV_LABEL: req.context.env,
-                    }},
+                    }, "annotations": {CREATE_ID: id}},
                 });
-                let res = client.create("/api/v1/namespaces", &body).await?;
+                let res = client
+                    .create("/api/v1/namespaces", &body)
+                    .await
+                    .map_err(|e| e.with_cookie(pending()))?;
                 match res.status {
                     200..=299 => {
                         let uid = res.body["metadata"]["uid"].as_str().unwrap_or_default();
@@ -425,8 +462,9 @@ impl KubernetesWorkload {
                     409 => Err(DriverError::Transient {
                         message: format!("namespace `{}` was created meanwhile", inputs.namespace),
                         retry_after: Some(Duration::from_secs(1)),
-                    }),
-                    _ => Err(answer(client, "creating the namespace", &res)),
+                    }
+                    .with_cookie(pending())),
+                    _ => Err(answer(client, "creating the namespace", &res).with_cookie(pending())),
                 }
             }
             _ => Err(answer(client, "reading the namespace", &res)),
@@ -490,8 +528,10 @@ impl KubernetesWorkload {
                 hash_key: String::new(),
                 moved_from: moved.map(Box::new),
                 ready_pods: String::new(),
+                creating: None,
             },
         };
+        inventory.creating = None;
         inventory.hash_key = hash_key;
         inventory.ready_pods.clear();
         inventory.ready_by = now() + timeout.as_secs();

@@ -464,3 +464,19 @@ fn unresolved_placeholders_are_checked_once_resolved() {
     let e = preflight_unresolved(&function).unwrap_err();
     assert!(e.0.contains("container workloads only"), "{e}");
 }
+
+#[test]
+fn checks_go_on_past_a_value_a_placeholder_stands_for() {
+    // The port waits on its placeholder; the queue trigger after it is
+    // still refused.
+    let e = preflight_unresolved(&web(json!({
+        "service": {"ports": {"http": {"port": "${values.port}"}}},
+        "triggers": {"jobs": {"queue": {"resource": "orders"}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("queue trigger"), "{e}");
+    // So is a reserved target key next to a placeholder value.
+    let e = preflight_unresolved(&web(json!({"target": {"kubernetes": {"pod": {
+        "labels": {"zone": "${values.zone}", "openporch.dev/app": "x"}}}}})))
+    .unwrap_err();
+    assert!(e.0.contains("may not set"), "{e}");
+}
