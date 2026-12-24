@@ -211,6 +211,13 @@ fn definitions_are_checked_without_calls() {
     assert!(e.contains("https://"), "{e}");
     let e = check(
         "openporch/k8s-cluster-static",
+        &object(json!({"server": "https://c.example", "ca_data": "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n"})),
+        &refs,
+    )
+    .unwrap_err();
+    assert!(e.contains("ca_data"), "{e}");
+    let e = check(
+        "openporch/k8s-cluster-static",
         &object(json!({"server": "https://c"})),
         &Map::new(),
     )

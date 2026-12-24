@@ -170,7 +170,7 @@ impl KubeClient {
         };
         let http = builder.build().map_err(|e| {
             invalid(format!(
-                "cannot set up a client for the cluster: {}",
+                "the cluster CA `ca_data` or the client certificate is not usable: {}",
                 without_url(&e)
             ))
         })?;

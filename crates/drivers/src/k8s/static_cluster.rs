@@ -145,20 +145,16 @@ pub(crate) fn check_definition(
         .keys()
         .map(|k| (k.clone(), Value::from("stand-in")))
         .collect();
-    let (access, _) = parse(&values, &stand_ins).map_err(|e| e.to_string())?;
-    if access.server != "https://placeholder.invalid" {
-        let url = reqwest::Url::parse(&access.server)
-            .map_err(|e| format!("the cluster server `{}` is not a URL: {e}", access.server))?;
-        if url.scheme() != "https" {
-            return Err(format!(
-                "the cluster server `{}` must be an https:// URL",
-                access.server
-            ));
-        }
+    let (mut access, _) = parse(&values, &stand_ins).map_err(|e| e.to_string())?;
+    // The client checks the server URL and parses the CA and, when given
+    // inline, the certificate, as a deployment would.
+    if let super::ClusterAuth::ClientCert { cert, key } = &access.auth
+        && (cert == "stand-in" || key == "stand-in")
+    {
+        // References: the certificate is checked when the definition runs.
+        access.auth = super::ClusterAuth::Token("stand-in".into());
     }
-    if let Some(ca) = &access.ca_data {
-        super::pem(ca, "the cluster CA `ca_data`").map_err(|e| e.to_string())?;
-    }
+    KubeClient::new(&access).map_err(|e| e.to_string())?;
     Ok(())
 }
 
