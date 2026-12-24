@@ -6,6 +6,7 @@ use std::sync::Arc;
 use openporch_core::catalog::BUILTIN_DRIVER_NAMESPACE;
 use openporch_core::ids;
 
+use crate::k8s::{Eks, EksConfig, StaticCluster};
 use crate::{Driver, Echo, NoneDriver, Template};
 
 /// Why a driver could not be registered.
@@ -26,13 +27,17 @@ pub struct DriverRegistry {
 }
 
 impl DriverRegistry {
-    /// A registry holding the built-in drivers.
+    /// A registry holding the built-in drivers. The EKS cluster driver calls
+    /// the EKS endpoint in `AWS_ENDPOINT_URL_EKS` or `AWS_ENDPOINT_URL` when
+    /// one is set, as the AWS SDKs do.
     pub fn with_builtins() -> Self {
         let mut registry = Self::default();
         for driver in [
             Arc::new(Echo::new()) as Arc<dyn Driver>,
             Arc::new(NoneDriver::new()),
             Arc::new(Template::new()),
+            Arc::new(StaticCluster::new()),
+            Arc::new(Eks::new(EksConfig::from_env())),
         ] {
             registry.drivers.insert(driver.info().id.clone(), driver);
         }

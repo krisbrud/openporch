@@ -618,7 +618,13 @@ fn registry_holds_builtins_and_reserves_their_namespace() {
     let mut registry = DriverRegistry::with_builtins();
     assert_eq!(
         registry.ids().collect::<Vec<_>>(),
-        ["openporch/echo", "openporch/none", "openporch/template"]
+        [
+            "openporch/echo",
+            "openporch/k8s-cluster-eks",
+            "openporch/k8s-cluster-static",
+            "openporch/none",
+            "openporch/template"
+        ]
     );
     assert!(registry.get("openporch/echo").is_some());
     let with_tofu = DriverRegistry::with_builtins().with_opentofu(OpenTofuConfig::new("/tmp/x"));

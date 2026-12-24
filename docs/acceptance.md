@@ -230,7 +230,7 @@ none is open.
 | Scenario | Status | Verified by |
 |---|---|---|
 | Cluster reference | deferred | Group 9 |
-| EKS cluster | deferred | Group 9 |
+| EKS cluster | covered | `crates/drivers/src/k8s/tests.rs::eks_clusters_are_described_with_the_account_and_get_a_token` (against a fake EKS API; the token itself: `crates/drivers/src/k8s/tests.rs::eks_tokens_match_known_vectors`). A real EKS cluster joins with `just e2e-eks` (task 9.5) |
 | Namespace per environment | deferred | Group 9 |
 | Function workload on Kubernetes | deferred | Group 9 |
 | Scheduled container | deferred | Group 9 |
@@ -434,4 +434,4 @@ none is open.
 
 ## Totals
 
-274 scenarios: 244 covered, 10 manual, 20 deferred, 0 gaps.
+274 scenarios: 245 covered, 10 manual, 19 deferred, 0 gaps.

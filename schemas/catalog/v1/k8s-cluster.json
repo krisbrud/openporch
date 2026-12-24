@@ -20,6 +20,9 @@
           "server": {
             "type": "string"
           },
+          "ca_data": {
+            "type": "string"
+          },
           "loadbalancer": {
             "type": "string"
           },
@@ -35,7 +38,13 @@
       "secrets": {
         "type": "object",
         "properties": {
-          "credentials": {
+          "token": {
+            "type": "string"
+          },
+          "client_cert": {
+            "type": "string"
+          },
+          "client_key": {
             "type": "string"
           }
         },

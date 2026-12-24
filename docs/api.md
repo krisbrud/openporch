@@ -1416,8 +1416,10 @@ Authorization: Bearer $ADMIN_TOKEN
 | PUT | `/orgs/{org}/resources/drivers/{driver}` | administer |
 | DELETE | `/orgs/{org}/resources/drivers/{driver}` | administer |
 
-The built-in drivers are `openporch/echo`, `openporch/none`, `openporch/template`
-and `openporch/opentofu`. An external driver is reached over HTTPS at its
+The built-in drivers are `openporch/echo`, `openporch/none`, `openporch/template`,
+`openporch/opentofu`, and the Kubernetes cluster drivers
+`openporch/k8s-cluster-static` and `openporch/k8s-cluster-eks`
+([docs/drivers/k8s-cluster.md](drivers/k8s-cluster.md)). An external driver is reached over HTTPS at its
 `target`, with its `token` sent as a bearer token; the token is a secret reference
 or `{value}`, and is read only when a deployment calls the driver.
 [docs/drivers/http.md](drivers/http.md) describes the protocol. Definitions may name
@@ -1547,6 +1549,8 @@ Authorization: Bearer $ADMIN_TOKEN
   {"id": "openporch/none", "builtin": true},
   {"id": "openporch/template", "builtin": true},
   {"id": "openporch/opentofu", "builtin": true},
+  {"id": "openporch/k8s-cluster-static", "builtin": true},
+  {"id": "openporch/k8s-cluster-eks", "builtin": true},
   {"id": "acme/vault-db", "builtin": false}
 ]
 ```
