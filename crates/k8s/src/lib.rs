@@ -241,22 +241,110 @@ pub fn preflight_unresolved(spec: &Value) -> Result<(), RenderError> {
     target(&spec)?;
     shape(&spec, false)?;
     // What only rendering checks (ports, probes, names, files), with
-    // stand-ins for what the run supplies. An error quoting a placeholder
-    // waits for its value.
-    let rendered = render(&Input {
-        app: "app",
-        env: "env",
-        workload: "workload",
-        namespace: "preflight",
-        deployment: None,
-        spec: &pruned,
-        secret_paths: &[],
-        patches: &[],
-        hash_key: b"preflight",
-    });
-    match rendered {
-        Err(e) if !e.0.contains("${") => Err(e),
-        _ => Ok(()),
+    // stand-ins for what the run supplies.
+    let render_check = |spec: &Value| {
+        render(&Input {
+            app: "app",
+            env: "env",
+            workload: "workload",
+            namespace: "preflight",
+            deployment: None,
+            spec,
+            secret_paths: &[],
+            patches: &[],
+            hash_key: b"preflight",
+        })
+        .map(|_| ())
+    };
+    // Rendering stops at its first error. One quoting a placeholder waits
+    // for its value: a stand-in value that passes that check takes its
+    // place, so the checks after it still run. When no stand-in passes, the
+    // rest waits too.
+    let mut spec = pruned;
+    for n in 1..=MAX_STAND_INS {
+        let e = match render_check(&spec) {
+            Ok(()) => return Ok(()),
+            Err(e) if !e.0.contains("${") => return Err(e),
+            Err(e) => e,
+        };
+        let Some(placeholder) = quoted_placeholder(&e.0) else {
+            return Ok(());
+        };
+        let mut passed = None;
+        for stand_in in stand_ins(n) {
+            let mut tried = spec.clone();
+            if !replace_strings(&mut tried, &placeholder, &stand_in) {
+                return Ok(());
+            }
+            match render_check(&tried) {
+                Ok(()) => return Ok(()),
+                Err(next) if next.0 != e.0 && !mentions(&next.0, &stand_in) => {
+                    passed = Some(tried);
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        match passed {
+            Some(next) => spec = next,
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// How many placeholders [`preflight_unresolved`] stands in for.
+const MAX_STAND_INS: usize = 32;
+
+/// Values to try for the `n`th placeholder that a render check stopped at:
+/// a name, a path, a quantity, a schedule and a time zone. Names and paths
+/// differ by `n`, so two placeholders never stand in as the same name.
+fn stand_ins(n: usize) -> [String; 5] {
+    [
+        format!("standin{n}"),
+        format!("/standin{n}"),
+        "1m".to_owned(),
+        "* * * * *".to_owned(),
+        "Etc/UTC".to_owned(),
+    ]
+}
+
+/// Whether an error message is about `stand_in` rather than the spec.
+fn mentions(message: &str, stand_in: &str) -> bool {
+    message.contains(&format!("`{stand_in}`")) || (stand_in.len() > 4 && message.contains(stand_in))
+}
+
+/// The first `${...}` an error message quotes.
+fn quoted_placeholder(message: &str) -> Option<String> {
+    let start = message.find("${")?;
+    let end = message[start..].find('}')?;
+    Some(message[start..=start + end].to_owned())
+}
+
+/// Replaces every string value containing `placeholder` with `with`.
+/// Returns whether any was replaced.
+fn replace_strings(v: &mut Value, placeholder: &str, with: &str) -> bool {
+    match v {
+        Value::String(s) if s.contains(placeholder) => {
+            *s = with.to_owned();
+            true
+        }
+        Value::Array(items) => {
+            items
+                .iter_mut()
+                .map(|i| replace_strings(i, placeholder, with))
+                .filter(|replaced| *replaced)
+                .count()
+                > 0
+        }
+        Value::Object(map) => {
+            map.values_mut()
+                .map(|i| replace_strings(i, placeholder, with))
+                .filter(|replaced| *replaced)
+                .count()
+                > 0
+        }
+        _ => false,
     }
 }
 

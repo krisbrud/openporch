@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::api::{self, Kind, Kinds};
+use super::api::{Kind, Kinds};
 use super::client::{ClusterAccess, KubeClient, KubeResponse, auth};
 use super::{invalid, opt_str};
 use crate::{
@@ -65,10 +65,18 @@ struct Inventory {
     /// retry that the namespace it finds is the one it created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     creating: Option<(String, String)>,
+    /// The random ID of an apply in progress, set on every object it applies
+    /// ([`APPLY_ID`]): when an answer was lost, an unrecorded object carrying
+    /// it is one this apply made.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    applying: String,
 }
 
 /// The annotation carrying [`Inventory::creating`]'s ID.
 const CREATE_ID: &str = "openporch.dev/create-id";
+
+/// The annotation carrying [`Inventory::applying`]'s ID.
+const APPLY_ID: &str = "openporch.dev/apply-id";
 
 impl Inventory {
     /// Records `object`, replacing an earlier record of the same object.
@@ -473,10 +481,7 @@ impl KubernetesWorkload {
                     .and_then(|p| p.creating.as_ref())
                     .filter(|(ns, _)| *ns == inputs.namespace)
                     .map(|(_, id)| id.clone())
-                    .unwrap_or_else(|| {
-                        let bytes: [u8; 16] = rand::random();
-                        bytes.iter().map(|b| format!("{b:02x}")).collect()
-                    });
+                    .unwrap_or_else(random_id);
                 let pending = || {
                     let mut inventory = previous.cloned().unwrap_or_else(|| Inventory {
                         namespace: inputs.namespace.clone(),
@@ -594,9 +599,16 @@ impl KubernetesWorkload {
                 moved_from: moved.map(Box::new),
                 ready_pods: String::new(),
                 creating: None,
+                applying: String::new(),
             },
         };
         inventory.creating = None;
+        // A retry keeps the ID of the apply it repeats, so it recognizes
+        // the objects that apply made.
+        if inventory.applying.is_empty() {
+            inventory.applying = random_id();
+        }
+        let apply_id = inventory.applying.clone();
         inventory.hash_key = hash_key;
         inventory.ready_pods.clear();
         inventory.ready_by = now() + timeout.as_secs();
@@ -607,12 +619,18 @@ impl KubernetesWorkload {
         let keep =
             |e: DriverError, inventory: &Inventory| e.with_cookie(write_cookie(inventory).ok());
         for object in &rendered.objects {
+            let mut object = object.clone();
             let kind = self
-                .kind_of(&client, object)
+                .kind_of(&client, &object)
                 .await
                 .map_err(|e| keep(e, &inventory))?;
-            let kind_name = object["kind"].as_str().unwrap_or_default();
-            let name = object["metadata"]["name"].as_str().unwrap_or_default();
+            let kind_name = object["kind"].as_str().unwrap_or_default().to_owned();
+            let kind_name = kind_name.as_str();
+            let name = object["metadata"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let name = name.as_str();
             let path = kind.object(&inputs.namespace, name);
             if let Ok(cookie) = write_cookie(&inventory) {
                 self.checkpoint(req, cookie);
@@ -623,8 +641,14 @@ impl KubernetesWorkload {
             // else's, and applying would take it over.
             let live = client.get(&path).await.map_err(|e| keep(e, &inventory))?;
             match live.status {
-                404 => {}
+                // An object this apply creates carries its ID; one that
+                // exists keeps the ID it was created with, so applying
+                // again changes nothing.
+                404 => object["metadata"]["annotations"][APPLY_ID] = apply_id.clone().into(),
                 200 => {
+                    if let Some(id) = live.body["metadata"]["annotations"][APPLY_ID].as_str() {
+                        object["metadata"]["annotations"][APPLY_ID] = id.into();
+                    }
                     let recorded = inventory
                         .objects
                         .iter()
@@ -633,7 +657,7 @@ impl KubernetesWorkload {
                         Some(o) if !o.uid.is_empty() => {
                             live.body["metadata"]["uid"] == o.uid.as_str()
                         }
-                        _ => applied_by_us(&live.body, object),
+                        _ => applied_by_us(&live.body, &object, &apply_id),
                     };
                     if !ours {
                         return Err(keep(
@@ -654,7 +678,7 @@ impl KubernetesWorkload {
                     ));
                 }
             }
-            let res = match client.apply(&path, object).await {
+            let res = match client.apply(&path, &object).await {
                 Ok(res) => res,
                 Err(e) => {
                     // The answer may be lost though the apply landed: an
@@ -662,7 +686,7 @@ impl KubernetesWorkload {
                     // goes into the inventory, so a removal still deletes it.
                     if let Ok(found) = client.get(&path).await
                         && found.status == 200
-                        && applied_by_us(&found.body, object)
+                        && applied_by_us(&found.body, &object, &apply_id)
                     {
                         inventory.record(Owned {
                             api_version: kind.api_version.clone(),
@@ -720,6 +744,7 @@ impl KubernetesWorkload {
             return Err(e.with_cookie(write_cookie(&inventory).ok()));
         }
 
+        inventory.applying.clear();
         let cookie = write_cookie(&inventory)?;
         if !wait {
             return Ok(PutOutcome::Ready {
@@ -941,7 +966,7 @@ impl KubernetesWorkload {
         if let Some(pending) = self.pending_namespace(&client, &inventory).await?
             && (pending.namespace != inventory.namespace || inventory.namespace_uid.is_empty())
         {
-            self.delete_namespace(&client, req, &pending).await?;
+            keep_namespace(req, &pending);
         }
         Ok(DeleteOutcome::Deleted)
     }
@@ -976,8 +1001,8 @@ impl KubernetesWorkload {
         }
     }
 
-    /// Deletes what `inventory` records, and its namespace when openporch
-    /// created it and nothing else is left in it.
+    /// Deletes what `inventory` records. Its namespace stays, even one
+    /// openporch created (see [`keep_namespace`]).
     async fn remove_inventory(
         &self,
         client: &KubeClient,
@@ -992,7 +1017,7 @@ impl KubernetesWorkload {
                 .await?;
         }
         if inventory.namespace_owned && !inventory.namespace_uid.is_empty() {
-            self.delete_namespace(client, req, inventory).await?;
+            keep_namespace(req, inventory);
         }
         Ok(())
     }
@@ -1046,117 +1071,24 @@ impl KubernetesWorkload {
             ..Default::default()
         })
     }
-
-    /// Deletes the namespace openporch created when nothing else is left in
-    /// it. Objects it did not put there keep the namespace.
-    async fn delete_namespace(
-        &self,
-        client: &KubeClient,
-        req: &DriverRequest,
-        inventory: &Inventory,
-    ) -> Result<(), DriverError> {
-        let ns = &inventory.namespace;
-        let keep = |why: String| {
-            req.log.line(&format!(
-                "kept namespace `{ns}`: {why}; delete it yourself once nothing in it is needed"
-            ));
-        };
-        let kinds = match api::namespaced_kinds(client).await {
-            Ok(kinds) => kinds,
-            Err(why) => {
-                keep(format!(
-                    "could not list every kind the cluster serves ({why}), so it may hold \
-                     objects this workload did not create"
-                ));
-                return Ok(());
-            }
-        };
-        let mut items = Vec::new();
-        for k in kinds {
-            let res = client.get(&k.collection(ns)).await?;
-            if res.status == 404 {
-                continue;
-            }
-            if res.status != 200 {
-                keep(format!(
-                    "listing {} `{}` failed with HTTP {}, so it may hold objects this \
-                     workload did not create",
-                    k.api_version, k.plural, res.status
-                ));
-                return Ok(());
-            }
-            for item in res.body["items"].as_array().into_iter().flatten() {
-                items.push((k.plural.clone(), item.clone()));
-            }
-        }
-        let others = foreign(inventory, &items);
-        if !others.is_empty() {
-            let mut others = others;
-            others.truncate(5);
-            keep(format!(
-                "it holds objects this workload did not create ({})",
-                others.join(", ")
-            ));
-            return Ok(());
-        }
-        let res = client
-            .delete(
-                &format!("/api/v1/namespaces/{ns}"),
-                Some(&inventory.namespace_uid),
-            )
-            .await?;
-        match res.status {
-            200..=299 => {
-                req.log.line(&format!("deleted namespace `{ns}`"));
-                Ok(())
-            }
-            404 | 409 => Ok(()),
-            _ => Err(answer(client, &format!("deleting namespace `{ns}`"), &res)),
-        }
-    }
 }
 
-/// The objects in a namespace that keep it: everything except what Kubernetes
-/// creates in every namespace, the workload's own objects, and objects owned
-/// by another object in the namespace (the owner is judged instead).
-fn foreign(inventory: &Inventory, items: &[(String, Value)]) -> Vec<String> {
-    let uid = |item: &Value| {
-        item["metadata"]["uid"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let present: std::collections::HashSet<String> = items.iter().map(|(_, i)| uid(i)).collect();
-    let ours = |u: &str| inventory.objects.iter().any(|o| o.uid == u);
-    let services: Vec<&str> = inventory
-        .objects
-        .iter()
-        .filter(|o| o.kind == "Service")
-        .map(|o| o.name.as_str())
-        .collect();
-    let mut others = Vec::new();
-    for (plural, item) in items {
-        let name = item["metadata"]["name"].as_str().unwrap_or_default();
-        let being_deleted = ours(&uid(item)) || item["metadata"]["deletionTimestamp"].is_string();
-        let default = matches!(
-            (plural.as_str(), name),
-            ("configmaps", "kube-root-ca.crt") | ("serviceaccounts", "default")
-        )
-            // The endpoints controller names these after the Service.
-            || (plural == "endpoints" && services.contains(&name));
-        let owned = item["metadata"]["ownerReferences"]
-            .as_array()
-            .is_some_and(|refs| {
-                refs.iter().any(|r| {
-                    let owner = r["uid"].as_str().unwrap_or_default();
-                    ours(owner) || present.contains(owner)
-                })
-            });
-        if !being_deleted && !default && !owned {
-            others.push(format!("{plural} `{name}`"));
-        }
-    }
-    others
+/// A random 128-bit ID, in hex.
+fn random_id() -> String {
+    let bytes: [u8; 16] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Logs that the namespace openporch created stays. Whether a namespace is
+/// empty cannot be established atomically: anything created in it between a
+/// check and the deletion would be deleted with it. So openporch never
+/// deletes a namespace; a person does once nothing in it is needed.
+fn keep_namespace(req: &DriverRequest, inventory: &Inventory) {
+    req.log.line(&format!(
+        "kept namespace `{}`, which openporch created: deleting a namespace deletes \
+         everything in it, so delete it yourself once nothing in it is needed",
+        inventory.namespace
+    ));
 }
 
 /// How far a Deployment is.
@@ -1196,9 +1128,14 @@ fn deployment_state(d: &Value) -> DeploymentState {
 }
 
 /// A pod's last waiting or termination reason and message.
-/// Whether `found` is `rendered` as openporch applied it: the same
-/// workload's labels, and fields managed by openporch's field manager.
-fn applied_by_us(found: &Value, rendered: &Value) -> bool {
+/// Whether `found` is `rendered` as the apply with ID `apply_id` applied it:
+/// that apply's random ID, the same workload's labels, and fields managed by
+/// openporch's field manager. Labels and the manager alone are no proof,
+/// since anyone can set them; the ID is known only to that apply.
+fn applied_by_us(found: &Value, rendered: &Value, apply_id: &str) -> bool {
+    if apply_id.is_empty() || found["metadata"]["annotations"][APPLY_ID] != apply_id {
+        return false;
+    }
     let labels = |v: &Value, k: &str| v["metadata"]["labels"][k].clone();
     let same = [MANAGED_BY, APP_LABEL, ENV_LABEL, WORKLOAD_LABEL]
         .iter()
@@ -1364,9 +1301,6 @@ fn changes(rendered: &Rendered, previous: Option<&Inventory>, namespace: &str) -
                     format!("{}/{}/{}", p.namespace, o.kind, o.name),
                 ));
             }
-        }
-        if p.namespace != namespace && p.namespace_owned {
-            actions.push((Action::Delete, format!("Namespace/{}", p.namespace)));
         }
     }
     let mut hash = Sha256::new();

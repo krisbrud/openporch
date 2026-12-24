@@ -492,4 +492,16 @@ fn render_checks_run_before_placeholders_resolve() {
     preflight_unresolved(&web(json!({"target": {"kubernetes": {"pod": {
         "nodeSelector": {"zone": "${values.zone}"}}}}})))
     .unwrap();
+    // A check that stops at a placeholder does not hide the ones after it.
+    let cron = json!({"triggers": {"nightly": {"schedule": {"cron": "${values.cron}"}}}});
+    preflight_unresolved(&web(cron.clone())).unwrap();
+    let mut bad = web(cron);
+    bad["containers"]["main"]["image"] = ".".into();
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
+    let mut bad = web(json!({"target": {"kubernetes": {"pod": {
+        "nodeSelector": {"zone": "${values.zone}"}}}}}));
+    bad["containers"]["main"]["image"] = ".".into();
+    let e = preflight_unresolved(&bad).unwrap_err();
+    assert!(e.0.contains("has no image"), "{e}");
 }

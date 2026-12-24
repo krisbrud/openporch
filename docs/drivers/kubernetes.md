@@ -66,12 +66,16 @@ service accounts cannot be requested.
    request annotated it with (`openporch.dev/create-id`) when that request's
    answer was lost; labels are not proof, since anyone can set them. Any other existing namespace is refused unless the
    definition sets `adopt_namespace: true`; an adopted namespace is recorded
-   as not owned and is never deleted. Until namespaces become a shared
+   as not owned. Until namespaces become a shared
    resource (task 9.3 part 2), a second workload in the same namespace adopts
    it.
 2. **Server-side apply.** Each object is applied with field manager
    `openporch` and without forcing conflicts, and only to an object that is
-   the workload's: one the inventory records with the same UID, or none. An
+   the workload's: one the inventory records with the same UID, or none.
+   Each apply annotates its objects with a random ID
+   (`openporch.dev/apply-id`) that the cookie keeps until it finishes, so a
+   retry after a lost answer recognizes an object that apply made; labels
+   and the field manager are not proof, since anyone can set them. An
    existing object of the same name that openporch did not create for the
    workload is refused rather than taken over. When another controller owns a
    field openporch sets, the apply fails with the API server's `409` message
@@ -79,8 +83,8 @@ service accounts cannot be requested.
    other controller or the workload.
 3. **Pruning.** Objects an earlier version applied that this one no longer
    renders, such as the Service after the ports were removed, are deleted. So
-   are the objects left in the old namespace when the namespace changes, and
-   that namespace when openporch created it. Deletions are destructive, so the
+   are the objects left in the old namespace when the namespace changes; the
+   old namespace stays (see Removal). Deletions are destructive, so the
    driver plans them (`Delete <namespace>/<kind>/<name>`) and the deployment
    needs a permit for that plan; updates and creations need none.
 4. **Readiness.** With `deploy.status: available` (the default) a Deployment
@@ -113,15 +117,14 @@ Removing the workload deletes the objects in its inventory, each only if it
 still has the recorded UID, with its dependents (ReplicaSets, pods, Jobs)
 deleted in the background. Without an inventory, openporch has no record of
 applying anything, so it deletes nothing and logs the objects that carry the
-workload's labels for a person to remove. The namespace is deleted
-afterwards only when openporch owns it, its UID matches, and nothing else is
-in it. Every namespaced kind the cluster
-serves that can be listed and deleted is checked, custom resources included,
-at each API group's preferred version. Objects the workload did not create,
-such as another workload's, keep it, and the run log names them. What
-Kubernetes puts in every namespace, events, and objects owned by another
-object in the namespace do not count. When discovery or a listing fails,
-emptiness cannot be shown, so the namespace is kept and the log says why.
+workload's labels for a person to remove.
+
+The namespace stays, also when openporch created it, and the run log says
+so. Deleting a namespace deletes everything in it, and whether it is empty
+cannot be checked atomically: an object another workload or person creates
+between the check and the deletion would be deleted with it. Delete the
+namespace yourself once nothing in it is needed. Shared namespaces with
+reference counting come with task 9.3 part 2.
 
 ## Testing
 
@@ -129,5 +132,5 @@ emptiness cannot be shown, so the namespace is kept and the log says why.
 current kubeconfig context; the "Kubernetes drivers against kind" CI job runs
 them on kind. They cover apply, idempotent re-apply, a field conflict, pruning
 with a permit, a CronJob, a crash-looping container, adoption, and removal of
-the workload and its namespace. With `OPENPORCH_TEST_K8S_PODS=0` they skip what
+the workload, which keeps its namespace. With `OPENPORCH_TEST_K8S_PODS=0` they skip what
 needs running pods, for an API server without nodes.

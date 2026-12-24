@@ -162,8 +162,8 @@ async fn plans_come_from_the_render_and_the_inventory() {
     );
     assert_ne!(fp, pruned_fp);
 
-    // Moving to another namespace deletes what the old one holds, and the
-    // old namespace openporch created.
+    // Moving to another namespace deletes what the old one holds; the old
+    // namespace stays, even one openporch created.
     let mut req = with_cookie(offline(web()), &all);
     req.values.insert("namespace".into(), "shop-dev2".into());
     let (moved, _) = names(&driver.plan(&req).await.unwrap());
@@ -172,7 +172,7 @@ async fn plans_come_from_the_render_and_the_inventory() {
         "{moved:?}"
     );
     assert!(moved.contains(&"Delete shop-dev/Deployment/web".to_owned()));
-    assert!(moved.contains(&"Delete Namespace/shop-dev".to_owned()));
+    assert!(!moved.contains(&"Delete Namespace/shop-dev".to_owned()));
 
     // Plans never show secret values, nor depend on them.
     let (_, fp_other_secret) = {
@@ -497,6 +497,11 @@ async fn real_kubernetes_workload() {
     // Applying again is idempotent: the pod template, with its keyed
     // configuration hash, stays the same, so nothing restarts.
     let generation = d["metadata"]["generation"].clone();
+    // The apply that created it left its ID, which the next apply keeps.
+    let apply_id = d["metadata"]["annotations"][APPLY_ID].clone();
+    assert!(apply_id.is_string(), "{d}");
+    let inv: Inventory = serde_json::from_str(&req.cookie.as_ref().unwrap().data).unwrap();
+    assert!(inv.applying.is_empty());
     deploy(&driver, &mut req).await.unwrap();
     let d = c
         .client
@@ -505,6 +510,7 @@ async fn real_kubernetes_workload() {
         .unwrap()
         .body;
     assert_eq!(d["metadata"]["generation"], generation);
+    assert_eq!(d["metadata"]["annotations"][APPLY_ID], apply_id);
 
     // Another controller owning a field openporch sets is a conflict, not
     // forced, and the other controller's value stays.
@@ -626,43 +632,10 @@ async fn real_kubernetes_workload() {
     let kept = c.client.get(&base).await.unwrap().body;
     assert!(kept["metadata"]["deletionTimestamp"].is_null(), "{kept}");
 
-    // A namespace holding an object openporch did not create is kept, also
-    // when it is of a kind openporch knows nothing about.
-    let crd = json!({"apiVersion": "apiextensions.k8s.io/v1",
-        "kind": "CustomResourceDefinition",
-        "metadata": {"name": "widgets.test.openporch.dev"},
-        "spec": {"group": "test.openporch.dev", "scope": "Namespaced",
-            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
-            "versions": [{"name": "v1", "served": true, "storage": true,
-                "schema": {"openAPIV3Schema": {"type": "object",
-                    "x-kubernetes-preserve-unknown-fields": true}}}]}});
-    let created = c
-        .client
-        .create(
-            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
-            &crd,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(created.status, 201 | 409), "{}", created.body);
-    let widgets = format!("/apis/test.openporch.dev/v1/namespaces/{ns}/widgets");
-    let foreign = json!({"apiVersion": "test.openporch.dev/v1", "kind": "Widget",
-        "metadata": {"name": "someone-elses"}});
-    let mut made = 0;
-    for _ in 0..50 {
-        made = c.client.create(&widgets, &foreign).await.unwrap().status;
-        if made == 201 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert_eq!(made, 201);
-    // Removing the workload that created the namespace deletes its objects;
-    // the namespace stays while the foreign object is in it.
-    assert!(matches!(
-        driver.delete(&req).await.unwrap(),
-        DeleteOutcome::Deleted
-    ));
+    // Removing the workload that created the namespace deletes its objects
+    // and keeps the namespace too: whether it is empty cannot be checked
+    // atomically, so a person deletes it.
+    remove_keeping(&driver, &mut req, &c, &ns).await;
     assert_eq!(
         status(
             &c,
@@ -672,27 +645,7 @@ async fn real_kubernetes_workload() {
         404
     );
     assert_eq!(status(&c, &format!("{base}/secrets/web")).await, 404);
-    let kept = c.client.get(&base).await.unwrap().body;
-    assert!(kept["metadata"]["deletionTimestamp"].is_null(), "{kept}");
-
-    // Once only openporch's objects were in it, the last removal deletes
-    // the namespace openporch created.
-    c.client
-        .delete(&format!("{widgets}/someone-elses"), None)
-        .await
-        .unwrap();
-    // Its cookie still records the namespace's UID, so it is still owned.
-    deploy(&driver, &mut req).await.unwrap();
-    assert!(matches!(
-        driver.delete(&req).await.unwrap(),
-        DeleteOutcome::Deleted
-    ));
-    let gone = c.client.get(&base).await.unwrap();
-    assert!(
-        gone.status == 404 || gone.body["metadata"]["deletionTimestamp"].is_string(),
-        "{}",
-        gone.body
-    );
+    c.client.delete(&base, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -807,71 +760,6 @@ async fn real_adopted_namespace() {
 }
 
 #[test]
-fn every_namespaced_kind_that_can_be_listed_and_deleted_is_checked() {
-    let discovery = json!({"resources": [
-        {"name": "widgets", "namespaced": true, "verbs": ["list", "delete", "get"]},
-        {"name": "widgets/status", "namespaced": true, "verbs": ["list", "delete"]},
-        {"name": "clusterwidgets", "namespaced": false, "verbs": ["list", "delete"]},
-        {"name": "pods", "namespaced": true, "verbs": ["get", "list"]},
-        {"name": "events", "namespaced": true, "verbs": ["list", "delete"]},
-    ]});
-    let kinds = super::api::listable("example.com/v1", &discovery).unwrap();
-    let names: Vec<_> = kinds.iter().map(|k| k.plural.as_str()).collect();
-    assert_eq!(names, ["widgets", "events"]);
-    assert_eq!(
-        kinds[0].collection("team"),
-        "/apis/example.com/v1/namespaces/team/widgets"
-    );
-    let core = super::api::listable("v1", &discovery).unwrap();
-    assert!(core.iter().all(|k| k.plural != "events"));
-    // What can be deleted but not listed cannot be seen, so emptiness
-    // cannot be shown.
-    let hidden = json!({"resources": [
-        {"name": "secrets2", "namespaced": true, "verbs": ["get", "delete"]}]});
-    let e = super::api::listable("example.com/v1", &hidden).unwrap_err();
-    assert!(e.contains("not listed"), "{e}");
-}
-
-#[test]
-fn only_objects_nobody_in_the_namespace_owns_keep_it() {
-    let inventory = Inventory {
-        namespace: "team".into(),
-        objects: vec![Owned {
-            api_version: "v1".into(),
-            kind: "Service".into(),
-            name: "api".into(),
-            uid: "svc".into(),
-        }],
-        ..Default::default()
-    };
-    let obj = |name: &str, uid: &str, owner: Option<&str>| {
-        let mut meta = json!({"name": name, "uid": uid});
-        if let Some(o) = owner {
-            meta["ownerReferences"] = json!([{"uid": o}]);
-        }
-        json!({"metadata": meta})
-    };
-    let items = vec![
-        ("services".to_owned(), obj("api", "svc", None)),
-        ("endpoints".to_owned(), obj("api", "ep", None)),
-        ("endpointslices".to_owned(), obj("api-x", "es", Some("svc"))),
-        ("configmaps".to_owned(), obj("kube-root-ca.crt", "ca", None)),
-        ("secrets".to_owned(), {
-            let mut token = obj("long-lived", "t1", None);
-            token["type"] = "kubernetes.io/service-account-token".into();
-            token
-        }),
-        ("widgets".to_owned(), obj("mine", "w1", None)),
-        ("pods".to_owned(), obj("mine-0", "p1", Some("w1"))),
-        ("pods".to_owned(), obj("orphan", "p2", Some("gone"))),
-    ];
-    assert_eq!(
-        super::foreign(&inventory, &items),
-        ["secrets `long-lived`", "widgets `mine`", "pods `orphan`"]
-    );
-}
-
-#[test]
 fn a_pod_whose_container_stopped_keeps_the_workload_from_being_ready() {
     let running = json!({"metadata": {"name": "web-1", "uid": "u1"}, "status": {"containerStatuses": [
         {"name": "main", "ready": true, "restartCount": 2, "state": {"running": {}}}]}});
@@ -945,9 +833,14 @@ async fn real_lost_namespace_answer() {
     assert!(inv.namespace_owned);
     assert_eq!(inv.namespace_uid, created.body["metadata"]["uid"]);
     assert_eq!(inv.creating, None);
-    remove_until_gone(&driver, &mut req, &c, &ns).await;
+    remove_keeping(&driver, &mut req, &c, &ns).await;
 
-    // Removed before any retry, the namespace goes too.
+    c.client
+        .delete(&format!("/api/v1/namespaces/{ns}"), None)
+        .await
+        .unwrap();
+
+    // Removed before any retry, the namespace stays, and the log names it.
     let ns2 = unique("porch-lost");
     let made = c
         .client
@@ -970,13 +863,16 @@ async fn real_lost_namespace_answer() {
         })
         .unwrap(),
     );
-    remove_until_gone(&driver, &mut req, &c, &ns2).await;
+    remove_keeping(&driver, &mut req, &c, &ns2).await;
+    c.client
+        .delete(&format!("/api/v1/namespaces/{ns2}"), None)
+        .await
+        .unwrap();
 }
 
-/// Removes the workload until its namespace is deleted. Discovery can fail
-/// for a moment while another test adds a custom resource, which keeps the
-/// namespace; removal is repeatable.
-async fn remove_until_gone(
+/// Removes the workload and checks that its namespace stayed and the log
+/// says so.
+async fn remove_keeping(
     driver: &KubernetesWorkload,
     req: &mut DriverRequest,
     c: &Cluster,
@@ -985,22 +881,28 @@ async fn remove_until_gone(
     let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let sink = lines.clone();
     req.log = LogSink::new(move |l| sink.lock().unwrap().push(l.to_owned()));
-    for _ in 0..10 {
-        assert!(matches!(
-            driver.delete(req).await.unwrap(),
-            DeleteOutcome::Deleted
-        ));
-        let now = c
-            .client
-            .get(&format!("/api/v1/namespaces/{ns}"))
-            .await
-            .unwrap();
-        if now.status == 404 || now.body["metadata"]["deletionTimestamp"].is_string() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    panic!("namespace `{ns}` was kept: {:?}", lines.lock().unwrap());
+    assert!(matches!(
+        driver.delete(req).await.unwrap(),
+        DeleteOutcome::Deleted
+    ));
+    let now = c
+        .client
+        .get(&format!("/api/v1/namespaces/{ns}"))
+        .await
+        .unwrap();
+    assert_eq!(now.status, 200, "{}", now.body);
+    assert!(
+        now.body["metadata"]["deletionTimestamp"].is_null(),
+        "{}",
+        now.body
+    );
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(&format!("kept namespace `{ns}`"))),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]
@@ -1024,4 +926,27 @@ async fn a_call_stopped_at_its_deadline_returns_its_checkpoint() {
         panic!("not failed");
     };
     assert!(error.split().1.is_none());
+}
+
+#[test]
+fn only_an_object_with_the_apply_id_counts_as_applied_by_us() {
+    let labels = json!({MANAGED_BY: "openporch", APP_LABEL: "shop", ENV_LABEL: "dev",
+        WORKLOAD_LABEL: "web"});
+    let rendered = json!({"metadata": {"name": "web", "labels": labels}});
+    let found = |id: Option<&str>| {
+        let mut v = json!({"metadata": {"name": "web", "labels": labels,
+            "managedFields": [{"manager": "openporch", "operation": "Apply"}]}});
+        if let Some(id) = id {
+            v["metadata"]["annotations"][APPLY_ID] = id.into();
+        }
+        v
+    };
+    assert!(applied_by_us(&found(Some("abc")), &rendered, "abc"));
+    // Labels and the field manager can be set by anyone.
+    assert!(!applied_by_us(&found(None), &rendered, "abc"));
+    assert!(!applied_by_us(&found(Some("other")), &rendered, "abc"));
+    assert!(!applied_by_us(&found(Some("")), &rendered, ""));
+    let mut unmanaged = found(Some("abc"));
+    unmanaged["metadata"]["managedFields"] = json!([]);
+    assert!(!applied_by_us(&unmanaged, &rendered, "abc"));
 }
