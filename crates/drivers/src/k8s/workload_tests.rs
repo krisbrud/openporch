@@ -988,3 +988,25 @@ fn deploy_settings_are_checked_before_anything_runs() {
             .contains("container workloads only")
     );
 }
+
+#[test]
+fn a_lost_apply_answer_is_recorded_only_for_our_object() {
+    let labels = json!({MANAGED_BY: "openporch", APP_LABEL: "shop", ENV_LABEL: "dev",
+        WORKLOAD_LABEL: "web"});
+    let rendered = json!({"metadata": {"name": "web", "labels": labels}});
+    let found = |labels: Value, manager: &str| {
+        json!({"metadata": {"name": "web", "uid": "u", "labels": labels,
+            "managedFields": [{"manager": manager, "operation": "Apply"}]}})
+    };
+    assert!(super::applied_by_us(
+        &found(labels.clone(), "openporch"),
+        &rendered
+    ));
+    assert!(!super::applied_by_us(
+        &found(labels.clone(), "kubectl"),
+        &rendered
+    ));
+    let mut other = labels;
+    other[WORKLOAD_LABEL] = "api".into();
+    assert!(!super::applied_by_us(&found(other, "openporch"), &rendered));
+}

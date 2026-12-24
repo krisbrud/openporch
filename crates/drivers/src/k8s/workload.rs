@@ -589,10 +589,30 @@ impl KubernetesWorkload {
                 .map_err(|e| keep(e, &inventory))?;
             let kind_name = object["kind"].as_str().unwrap_or_default();
             let name = object["metadata"]["name"].as_str().unwrap_or_default();
-            let res = client
-                .apply(&kind.object(&inputs.namespace, name), object)
-                .await
-                .map_err(|e| keep(e, &inventory))?;
+            let path = kind.object(&inputs.namespace, name);
+            let res = match client.apply(&path, object).await {
+                Ok(res) => res,
+                Err(e) => {
+                    // The answer may be lost though the apply landed: an
+                    // object of this workload that openporch manages fields of
+                    // goes into the inventory, so a removal still deletes it.
+                    if let Ok(found) = client.get(&path).await
+                        && found.status == 200
+                        && applied_by_us(&found.body, object)
+                    {
+                        inventory.record(Owned {
+                            api_version: kind.api_version.clone(),
+                            kind: kind_name.to_owned(),
+                            name: name.to_owned(),
+                            uid: found.body["metadata"]["uid"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        });
+                    }
+                    return Err(keep(e, &inventory));
+                }
+            };
             if !(200..300).contains(&res.status) {
                 let cookie = write_cookie(&inventory).ok();
                 return Err(
@@ -1109,6 +1129,21 @@ fn deployment_state(d: &Value) -> DeploymentState {
 }
 
 /// A pod's last waiting or termination reason and message.
+/// Whether `found` is `rendered` as openporch applied it: the same
+/// workload's labels, and fields managed by openporch's field manager.
+fn applied_by_us(found: &Value, rendered: &Value) -> bool {
+    let labels = |v: &Value, k: &str| v["metadata"]["labels"][k].clone();
+    let same = [MANAGED_BY, APP_LABEL, ENV_LABEL, WORKLOAD_LABEL]
+        .iter()
+        .all(|k| !labels(rendered, k).is_null() && labels(found, k) == labels(rendered, k));
+    let managed = found["metadata"]["managedFields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|m| m["manager"] == super::client::FIELD_MANAGER && m["operation"] == "Apply");
+    same && managed
+}
+
 /// The path listing the pods a Deployment selects.
 fn pods_path(inventory: &Inventory, deployment: &Value) -> String {
     let selector = deployment["spec"]["selector"]["matchLabels"]
