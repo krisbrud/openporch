@@ -333,7 +333,7 @@ echo "$answer" >"$work/answer.json"
 jq -e '.database == "ok" and .storage == "ok" and (.bucket | startswith("'"$prefix"'-")) and (.greeting | test("Kubernetes"))' \
   "$work/answer.json" >/dev/null || fail "unexpected answer from the pod: $answer"
 bucket_name=$(jq -r .bucket "$work/answer.json")
-aws s3api head-object --bucket "$bucket_name" --key openporch-check.txt >/dev/null ||
+[ "$(aws s3api list-objects-v2 --bucket "$bucket_name" --prefix openporch-check/ --query 'KeyCount' --output text)" -ge 1 ] ||
   fail "the pod's object is not in the bucket $bucket_name"
 # The pods run as the workload's ServiceAccount, which EKS Pod Identity maps
 # to the workload's role.

@@ -61,7 +61,7 @@ to pods that run as the ServiceAccount `web-container`, which the
 comes after the role and its association, since EKS gives a pod credentials
 only if the association exists when the pod starts.
 
-The server writes `openporch-check.txt` to the bucket and reads it back with
+The server writes `openporch-check/<pod name>.txt` to the bucket and reads it back with
 those credentials, signing the requests itself, and its readiness probe
 passes only when that works and the database accepts the sign-in. The cluster
 needs the EKS Pod Identity Agent: the `eks-pod-identity-agent` add-on, which

@@ -1598,9 +1598,10 @@ a role co-provisioned by a workload,
 `${resources.workload>aws-policy.outputs.arn}` lists the ARN of every policy
 that workload uses; [Kubernetes](kubernetes.md#aws-access-for-pods) gives pods
 their AWS access that way. A selector lists plain outputs only, and is
-refused in `provision.params`. Write the bracket form,
-`${resources['workload.kubernetes>aws-policy.s3'].outputs.arn}`, when both
-sides name a class.
+refused in `provision.params` and `driver_account`; a type or class it lists
+that does not exist fails the deployment rather than listing nothing. Either
+side can name a class, as in
+`${resources.workload.kubernetes>aws-policy.s3.outputs.arn}`.
 
 ```http
 POST /orgs/acme/resources/defs

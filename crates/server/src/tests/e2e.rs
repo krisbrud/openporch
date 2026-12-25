@@ -1624,8 +1624,9 @@ async fn the_example_web_container_deploys_on_kubernetes_from_either_form() {
                    "secrets": {"token": "${resources.k8s-cluster.outputs.token}"}},
                "provision": {"k8s-service-account.default": {"is_dependent": true}},
                "criteria": [{"class": "kubernetes"}]}),
-        // As in examples/aws-platform: the workload's ServiceAccount takes its
-        // name from the workload's role, which lists the workload's policies.
+        // Like examples/aws-platform, the workload's ServiceAccount reads the
+        // workload's role, which lists the workload's policies; here it also
+        // outputs the role's ARN, to check it came after the role.
         json!({"id": "k8s-service-account", "type": "k8s-service-account",
                "driver_type": "openporch/template",
                "driver_inputs": {"values": {

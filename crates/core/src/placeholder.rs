@@ -465,6 +465,9 @@ impl Expr {
             )),
             "resources" if definition => {
                 if let Some(select) = parse_selector(&segs[1..])? {
+                    if dialect == Dialect::DriverAccount {
+                        return Err(not_here("selectors are only allowed in driver inputs"));
+                    }
                     return Ok(select);
                 }
                 let (target, field) = parse_resource_ref(&segs[1..])?;
@@ -1362,6 +1365,19 @@ mod tests {
         assert!(e.to_string().contains("no ID"), "{e}");
         let e = resolve("${resources.workload>aws-policy.guresid}", &s).unwrap_err();
         assert!(e.to_string().contains("invalid placeholder syntax"), "{e}");
+        // Selectors are for driver inputs, not for picking an account.
+        let e = resolve_string(
+            "${resources.workload>aws-policy.outputs.arn}",
+            Dialect::DriverAccount,
+            &s,
+            Sink::Plain,
+            "driver_account",
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("only allowed in driver inputs"),
+            "{e}"
+        );
         // Secret outputs are never listed.
         let mut secret_policy = ResourceOutputs::default();
         secret_policy.secrets.insert("arn".into(), secret("p"));

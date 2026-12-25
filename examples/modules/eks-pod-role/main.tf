@@ -82,14 +82,30 @@ locals {
   service_account = trimprefix(var.workload, "modules.")
 }
 
-# Only EKS Pod Identity may assume the role, and only through an association,
-# which names this cluster, namespace and ServiceAccount.
+# Only EKS Pod Identity may assume the role, and only for pods of this
+# cluster, namespace and ServiceAccount: Pod Identity tags each session with
+# them, so an association elsewhere cannot use the role.
 data "aws_iam_policy_document" "assume" {
   statement {
     actions = ["sts:AssumeRole", "sts:TagSession"]
     principals {
       type        = "Service"
       identifiers = ["pods.eks.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks-cluster-name"
+      values   = [var.cluster_name]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/kubernetes-namespace"
+      values   = [var.namespace]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/kubernetes-service-account"
+      values   = [local.service_account]
     }
   }
 }

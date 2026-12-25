@@ -5,8 +5,9 @@ It uses the Python standard library alone, so it runs on the stock
 `python:3.13-alpine` image with this file mounted from a ConfigMap; no image needs
 building. It speaks just enough of the PostgreSQL protocol to sign in:
 TLS when the server offers it, then SCRAM-SHA-256, MD5 or a plain password.
-It writes and reads back one object in the bucket with credentials from EKS
-Pod Identity, signing the S3 requests itself (Signature Version 4).
+It writes and reads back an object, `openporch-check/<pod name>.txt`, in the
+bucket with credentials from EKS Pod Identity, signing the S3 requests itself
+(Signature Version 4), at most once a minute once it worked.
 
 Settings come from the environment: PORT, GREETING, BUCKET, BUCKET_REGION, the
 libpq variables PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD, and the
@@ -37,7 +38,14 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHECK_EVERY = 5.0
+# Each storage check writes an object, which S3 bills.
+STORAGE_CHECK_EVERY = 60.0
 TIMEOUT = 5.0
+# Each pod writes its own object, so pods never read back another's.
+CHECK_KEY = f"openporch-check/{socket.gethostname()}.txt"
+# The Pod Identity endpoint is on the node's link-local address, never behind
+# a proxy.
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 _lock = threading.Lock()
 _last = (0.0, "not checked yet")
@@ -203,7 +211,7 @@ def credentials():
     if token_file:
         with open(token_file, encoding="utf-8") as f:
             request.add_header("Authorization", f.read().strip())
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+    with _direct.open(request, timeout=TIMEOUT) as response:
         body = json.load(response)
     expires = datetime.fromisoformat(body["Expiration"].replace("Z", "+00:00"))
     _credentials = {
@@ -230,7 +238,8 @@ def s3_request(method, key, body=b""):
     endpoint = os.environ.get("AWS_ENDPOINT_URL_S3", "")
     if endpoint:
         parts = urllib.parse.urlsplit(endpoint)
-        scheme, host, path = parts.scheme, parts.netloc, f"/{bucket}/{key}"
+        scheme, host = parts.scheme, parts.netloc
+        path = f"{parts.path.rstrip('/')}/{bucket}/{key}"
     else:
         scheme, host, path = "https", f"{bucket}.s3.{region}.amazonaws.com", f"/{key}"
     path = urllib.parse.quote(path, safe="/-_.~")
@@ -279,12 +288,14 @@ def storage_status():
     global _storage_last
     with _storage_lock:
         checked, status = _storage_last
-        if time.monotonic() - checked < CHECK_EVERY:
+        if status == "ok" and time.monotonic() - checked < STORAGE_CHECK_EVERY:
+            return status
+        if status != "ok" and time.monotonic() - checked < CHECK_EVERY:
             return status
         try:
             written = f"checked at {time.time():.0f}".encode()
-            s3_request("PUT", "openporch-check.txt", written)
-            if s3_request("GET", "openporch-check.txt") != written:
+            s3_request("PUT", CHECK_KEY, written)
+            if s3_request("GET", CHECK_KEY) != written:
                 raise StorageError("the object read back differs")
             status = "ok"
         except Exception as e:  # noqa: BLE001 - any failure is reported, not raised

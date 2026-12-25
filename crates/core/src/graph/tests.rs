@@ -666,9 +666,26 @@ fn a_selector_depends_on_what_it_lists() {
             .iter()
             .any(|d| d == role)
     );
-    // With a class, only that class is listed; here there is none.
-    let g = role_graph(json!({"p": "${resources['workload>aws-policy.s3'].outputs.arn}"})).unwrap();
-    assert!(deps(&g, role).is_empty());
+    // With a class, only that class is listed.
+    let g = role_graph(json!({"p": "${resources['workload>aws-policy.default'].outputs.arn}"}))
+        .unwrap();
+    assert_eq!(deps(&g, role).len(), 2);
+}
+
+#[test]
+fn a_selector_naming_an_unknown_type_or_class_fails() {
+    // A typo would otherwise list nothing, and the role would lack access.
+    let e = role_graph(json!({"p": "${resources.workload>aws-polcy.outputs.arn}"})).unwrap_err();
+    assert!(
+        matches!(&e, GraphError::UnknownType { ty, .. } if ty.as_str() == "aws-polcy"),
+        "{e}"
+    );
+    let e =
+        role_graph(json!({"p": "${resources.workload>aws-policy.s4.outputs.arn}"})).unwrap_err();
+    assert!(
+        matches!(&e, GraphError::MissingClass { class, .. } if class.as_str() == "s4"),
+        "{e}"
+    );
 }
 
 #[test]

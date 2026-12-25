@@ -438,13 +438,32 @@ impl Builder<'_> {
                 }
                 Expr::Select {
                     anchor, ty, class, ..
-                } => self.selectors.push(Selector {
-                    from: d.clone(),
-                    path: path(&loc),
-                    anchor,
-                    ty,
-                    class,
-                }),
+                } => {
+                    // A misspelt type or class would list nothing, and the
+                    // resource would quietly get less than it needs.
+                    if self.resource_type(&ty).is_none() {
+                        return Err(GraphError::UnknownType {
+                            path: path(&loc),
+                            ty,
+                        });
+                    }
+                    if let Some(c) = &class
+                        && !self.input.classes.contains(&ty, c)
+                    {
+                        return Err(GraphError::MissingClass {
+                            path: path(&loc),
+                            ty,
+                            class: c.clone(),
+                        });
+                    }
+                    self.selectors.push(Selector {
+                        from: d.clone(),
+                        path: path(&loc),
+                        anchor,
+                        ty,
+                        class,
+                    });
+                }
                 _ => {}
             }
         }
