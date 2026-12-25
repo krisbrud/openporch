@@ -199,8 +199,9 @@ for address in 'aws_iam_role_policy.eks[0]' 'aws_eks_access_entry.openporch[0]' 
   'openporch_resource_definition.namespace[0]' 'openporch_resource_definition.kubernetes[0]'; do
   grep -qF "# $address will be created" "$work/eks-plan.log" || { cat "$work/eks-plan.log" >&2; fail "the eks variant does not create $address"; }
 done
-# What needs no EKS: the server checks each definition's driver inputs when it
-# is written.
+# The namespace and workload definitions need no EKS, so they are applied:
+# the server checks their driver inputs when they are written. The cluster's
+# definition waits for the access entry and is only planned.
 applying=1
 tofu apply -no-color -input=false -auto-approve "${eks_vars[@]}" \
   -target 'openporch_resource_definition_criteria.namespace[0]' \

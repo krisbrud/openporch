@@ -288,7 +288,8 @@ pub(crate) async fn score(session: &Session, cmd: ScoreCmd, io: &mut Io<'_>) -> 
 /// names a local `source` given its `content` instead, read relative to the
 /// document's directory (the current one for standard input), as Score
 /// tools do: the server never reads local files. A document without such
-/// files is returned as it is.
+/// files is returned as it is. Overlays hold no files, so they need no such
+/// step.
 pub(crate) fn inline_sources(text: String, file: &std::path::Path) -> Result<String, String> {
     let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&text) else {
         // The server reports what is wrong with the document.

@@ -14,7 +14,10 @@ The container runs the stock `python:3.13-alpine` image, so nothing needs
 building. Its program, [`app/server.py`](app/server.py), is mounted as a file:
 `files./app/server.py.source` names it, and `porch` reads it into the file's
 `content` before it sends the document, since the server never reads local
-files. `noExpand: true` keeps placeholders from being looked for in it.
+files. `noExpand: true` keeps placeholders from being looked for in it. A
+`source` can name any file you can read, relative to the document; its
+content goes to the server and into a ConfigMap, so never point one at a
+secret.
 The server uses the Python standard library alone and answers:
 
 | Path | Answer |

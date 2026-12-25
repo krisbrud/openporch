@@ -1,7 +1,7 @@
 """A small web server that reports whether it can sign in to its database.
 
 It uses the Python standard library alone, so it runs on the stock
-`python:3-alpine` image with this file mounted from a ConfigMap; no image needs
+`python:3.13-alpine` image with this file mounted from a ConfigMap; no image needs
 building. It speaks just enough of the PostgreSQL protocol to sign in:
 TLS when the server offers it, then SCRAM-SHA-256, MD5 or a plain password.
 
@@ -162,8 +162,8 @@ def database_status():
         try:
             sign_in()
             status = "ok"
-        except (OSError, DatabaseError, ValueError, KeyError) as e:
-            status = f"cannot sign in: {e}"
+        except Exception as e:  # noqa: BLE001 - any failure is reported, not raised
+            status = f"cannot sign in: {type(e).__name__}: {e}"
         _last = (time.monotonic(), status)
         return status
 

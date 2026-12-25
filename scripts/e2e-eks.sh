@@ -107,11 +107,19 @@ export KUBECONFIG="$work/kubeconfig"
 echo "== working in $work, name prefix $prefix, account $account, region $region, cluster $cluster"
 
 step() { echo "== $*"; printf -- '- %s\n' "$*" >>"$results"; }
+# Copies standard input to standard output, leaving out any line with the
+# database password once the test has read it, which a regression could log.
+secret=
+redact() {
+  SECRET="$secret" awk '
+    ENVIRON["SECRET"] != "" && index($0, ENVIRON["SECRET"]) { print "[a line with the database password, left out]"; next }
+    { print }'
+}
 fail() {
-  echo "FAILED: $1" >&2
+  echo "FAILED: $1" | redact >&2
   if [ -f "$work/server.log" ]; then
     echo "== server log" >&2
-    tail -80 "$work/server.log" >&2
+    tail -80 "$work/server.log" | redact >&2
   fi
   exit 1
 }
@@ -177,8 +185,12 @@ cleanup() {
   if [ -n "$app_created" ] && [ -z "$left" ]; then
     porch delete app "$app" >/dev/null 2>&1 || echo "could not delete the application $app" >&2
   fi
+  # The namespace depends on nothing the platform holds, so one left behind
+  # does not keep the platform.
+  local namespace_left=
   if [ -n "$namespace_created" ] && [ -z "$left" ]; then
-    kubectl delete namespace "$namespace" --wait=false >/dev/null 2>&1 || left+=" the namespace $namespace on $cluster;"
+    kubectl delete namespace "$namespace" --ignore-not-found --wait=false >/dev/null 2>&1 ||
+      namespace_left=" the namespace $namespace on $cluster;"
   fi
   if [ -n "$platform_applied" ]; then
     delete_snapshots || left+=" RDS snapshots named $prefix-*;"
@@ -189,6 +201,7 @@ cleanup() {
       left+=" the platform (state in $work/platform), kept because resources that use it are left;"
     fi
   fi
+  left+=$namespace_left
   kill "${server_pid:-}" "${forward_pid:-}" 2>/dev/null
   wait "${server_pid:-}" 2>/dev/null
   if [ -n "$left" ]; then
@@ -277,6 +290,10 @@ app_created=1
 porch create env "$env" --type development >/dev/null
 
 step "Deploy examples/web-container with porch workload deploy --wait"
+# The namespace must be the run's own, since the test deletes it at the end.
+if kubectl get namespace "$namespace" >/dev/null 2>&1; then
+  fail "the namespace $namespace already exists on $cluster; it is not this run's to delete"
+fi
 env_deployed=1
 namespace_created=1
 # Creating the RDS instance takes most of the time; the workload is applied
@@ -321,13 +338,14 @@ step "Check that the database password and the cluster token reached no log"
 password=$(kubectl -n "$namespace" get secrets -l openporch.dev/workload=web-container -o json |
   jq -r '[.items[].data["web.env.PGPASSWORD"] // empty][0] // empty' | base64 -d)
 [ -n "$password" ] || fail "no Secret with PGPASSWORD for the workload"
+secret=$password
 grep -q '"PGPASSWORD"' "$work/deployment.json" || fail "the Deployment does not set PGPASSWORD"
-for f in "$work/server.log" "$work"/*.out "$work/runtime.json" "$work/deployment.json"; do
-  grep -qF -- "$password" "$f" && fail "the database password is in $f"
-done
 for id in $(porch get deploys -o json | jq -r '.deployments[].id'); do
   porch logs deploy "$id" >"$work/log-$id.txt" 2>&1 || fail "could not read the log of deployment $id"
-  grep -qF -- "$password" "$work/log-$id.txt" && fail "the database password is in deployment $id's log"
+done
+# The password goes to grep as a pattern file, not on its command line.
+for f in "$work/server.log" "$work"/*.out "$work/runtime.json" "$work/deployment.json" "$work"/log-*.txt; do
+  grep -qF -f <(printf '%s\n' "$password") "$f" && fail "the database password is in $f"
 done
 unset password
 
@@ -352,7 +370,7 @@ if [ "${#left[@]}" != 0 ]; then
 fi
 
 step "Delete the namespace, the final database snapshot, the application and the platform"
-kubectl delete namespace "$namespace" --wait=false >/dev/null || fail "could not delete the namespace"
+kubectl delete namespace "$namespace" --ignore-not-found --wait=false >/dev/null || fail "could not delete the namespace"
 namespace_created=
 porch delete app "$app" >/dev/null || fail "the application was not deleted"
 app_created=

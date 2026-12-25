@@ -216,6 +216,10 @@ The results go to `target/e2e-eks-results.md`, or to `OPENPORCH_E2E_RESULTS`.
   - its subnets must span at least two availability zones, for RDS.
 
   The test adds the access entry and the namespace, and removes both.
+- **Kubernetes access for the operator's own identity**, through an access
+  entry or RBAC: the script writes a kubeconfig with `aws eks
+  update-kubeconfig` and uses it to read the workload's Deployment and
+  Secret, port-forward to its Service, and delete the namespace.
 
 ```sh
 export OPENPORCH_E2E_AWS_ACCOUNT=111122223333 AWS_REGION=eu-north-1
