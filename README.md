@@ -2,7 +2,7 @@
 
 openporch is an open source platform orchestrator written in Rust. It follows the object model of the [Humanitec Platform Orchestrator](https://developer.humanitec.com/platform-orchestrator/docs/introduction/overview/): developers describe a workload and the resources it needs, platform engineers configure resource definitions and matching criteria, and the orchestrator resolves a resource graph and provisions it through drivers.
 
-Platforms are configured with [OpenTofu](https://opentofu.org/) through the openporch provider. AWS is the first cloud, and serverless workloads (Lambda, DynamoDB, SQS, S3) deploy without Kubernetes. Kubernetes support follows in a later milestone.
+Platforms are configured with [OpenTofu](https://opentofu.org/) through the openporch provider. AWS is the first cloud, and serverless workloads (Lambda, DynamoDB, SQS, S3) deploy without Kubernetes. Container workloads can also run on Kubernetes clusters you already have, such as EKS; see [Kubernetes](docs/kubernetes.md).
 
 openporch runs as a single binary with an embedded SQLite database and an in-process executor, so one person can self-host it.
 
@@ -28,7 +28,8 @@ openporch is under active development. The milestone 1 specification lives in [`
 [Getting started](docs/getting-started.md) takes you from a clean machine to a
 Lambda function in your own AWS account, without Kubernetes. The
 [developer quickstart](docs/quickstart.md) runs a server locally and deploys
-a workload with the `porch` command line, without a cloud account. The [command reference](docs/cli.md)
+a workload with the `porch` command line, without a cloud account. [Kubernetes](docs/kubernetes.md)
+describes cluster definitions and deploying to EKS. The [command reference](docs/cli.md)
 lists every `porch` command, and the [API reference](docs/api.md) every route.
 [Operating openporch](docs/operations.md) covers health checks, shutdown, upgrades, backups and uninstalling.
 [Compatibility](docs/compatibility.md) lists the supported contract versions and
@@ -49,6 +50,7 @@ just docs   # run the documented examples and the quickstart against a dev serve
 just provider  # test the OpenTofu provider and load it into OpenTofu (needs Go and tofu)
 just example-platform  # apply examples/aws-platform against a dev server and AWS or Floci, then destroy it
 just e2e-aws  # opt-in: deploy the Lambda examples to a real AWS account and delete them (docs/e2e.md)
+just e2e-eks  # opt-in: deploy examples/web-container to an existing EKS cluster and delete it (docs/e2e.md)
 ```
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and
