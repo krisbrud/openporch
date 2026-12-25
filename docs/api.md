@@ -1579,9 +1579,10 @@ to a secret the definition did not write needs a
 
 The built-in drivers are documented in [drivers/template.md](drivers/template.md)
 and [drivers/opentofu.md](drivers/opentofu.md), and external drivers in
-[drivers/http.md](drivers/http.md). The server checks
-`openporch/opentofu` inputs when a definition is written; other drivers' inputs
-are checked when they run.
+[drivers/http.md](drivers/http.md). The server checks the
+inputs of `openporch/opentofu`, `openporch/k8s-cluster-static`,
+`openporch/k8s-cluster-eks` and `openporch/kubernetes` when a definition is
+written; other drivers' inputs are checked when they run.
 
 ```http
 POST /orgs/acme/resources/defs

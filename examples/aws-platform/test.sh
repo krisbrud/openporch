@@ -72,7 +72,7 @@ export OPENPORCH_TOKEN TF_IN_AUTOMATION=1
 # The token goes to curl in a file, not on its command line.
 (umask 077 && printf 'Authorization: Bearer %s\n' "$OPENPORCH_TOKEN" >"$work/auth")
 api() { curl -sf -H @"$work/auth" "$OPENPORCH_URL/orgs/acme/$1"; }
-post() { curl -sf -H @"$work/auth" -H 'Content-Type: application/json' -d "$2" "$OPENPORCH_URL/orgs/acme/$1"; }
+post() { curl -sS --fail-with-body -H @"$work/auth" -H 'Content-Type: application/json' -d "$2" "$OPENPORCH_URL/orgs/acme/$1"; }
 cat >"$work/tofurc" <<RC
 provider_installation {
   filesystem_mirror {
@@ -212,15 +212,19 @@ tofu apply -no-color -input=false -auto-approve "${eks_vars[@]}" \
 # The cluster's definition, as planned, is posted by hand: the server checks
 # its inputs without calling EKS.
 tofu plan -no-color -input=false -out "$work/eks.plan" "${eks_vars[@]}" >/dev/null || fail "the eks variant does not plan"
-cluster_def=$(tofu show -json "$work/eks.plan" | jq -c '.resource_changes[]
+tofu show -json "$work/eks.plan" >"$work/eks-plan.json" || fail "could not read the eks plan"
+cluster_def=$(jq -c '.resource_changes[]
   | select(.address == "openporch_resource_definition.eks_cluster[0]") | .change.after
-  | {id, type, driver_type, driver_account, driver_inputs: {values: .driver_inputs}}')
+  | {id, type, driver_type, driver_account, driver_inputs: {values: .driver_inputs}}' "$work/eks-plan.json") ||
+  fail "could not find the cluster definition in the eks plan"
 [ "$(jq -r .driver_inputs.values.name <<<"$cluster_def")" = sandbox ] || fail "the planned cluster definition: $cluster_def"
-post resources/defs "$cluster_def" >/dev/null || fail "the server refused the planned cluster definition: $cluster_def"
+refusal=$(post resources/defs "$cluster_def") || fail "the server refused the planned cluster definition $cluster_def: $refusal"
 curl -sf -X DELETE -H @"$work/auth" "$OPENPORCH_URL/orgs/acme/resources/defs/eks-cluster" >/dev/null ||
   fail "could not delete the posted cluster definition"
 tofu destroy -no-color -input=false -auto-approve "${eks_vars[@]}" >/dev/null || fail "the eks variant did not destroy"
 applying=
+left=$(api resources/defs | jq length) || fail "could not list definitions"
+[ "$left" = 0 ] || fail "the eks variant left definitions behind"
 
 echo "== the aws-identity variant: no external ID, no host identity, no secret"
 vars=(

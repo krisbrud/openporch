@@ -57,10 +57,19 @@ A client certificate and key (`client_cert`, `client_key`) can take the
 token's place. The server must be `https://`. Each deployment checks that the
 cluster accepts the credentials before anything is applied.
 
-Give the token only what openporch needs: creating namespaces, or none if you
-create them yourself and set `adopt_namespace`, and creating, changing and
-deleting Deployments, CronJobs, Services, ConfigMaps and Secrets in them, plus
-whatever objects your resources return as manifests.
+The cluster driver itself only checks that the token is accepted. The
+workload driver uses the same token, so give it what that driver needs, and no
+more:
+
+- get on the workload's namespace, and create too unless you create the
+  namespace yourself and set `adopt_namespace`;
+- get, list, create, patch and delete on Deployments, CronJobs, Services,
+  ConfigMaps and Secrets in it;
+- get and list on Pods and Jobs, for readiness and the runtime status;
+- the same rights on whatever objects your resources return as manifests,
+  including cluster-scope rights for kinds listed in `cluster_kinds`.
+
+The `edit` cluster role, bound in the namespace, covers the namespaced part.
 
 ### An EKS cluster
 
@@ -255,7 +264,8 @@ You need:
    Deployment, a Service, a ConfigMap with the server's code and a Secret with
    the database's user name and password. It finishes once the pod is ready,
    which it is only after it has signed in to the database.
-   `porch score deploy -f score.yaml --overlay overlay.yaml` deploys the same
+   `porch score deploy -f score.yaml --overlay overlay.yaml --wait --timeout 45m`
+   deploys the same
    workload from its Score form.
 
 4. **See how it runs.** openporch reads the Deployment and its pods live from
