@@ -1559,3 +1559,143 @@ async fn a_dependency_inheriting_a_shared_id_is_not_the_shared_resource() {
         assert!(web.contains(&format!("https://{host}/api")), "{web}");
     }
 }
+
+const WEB_CONTAINER: &str = include_str!("../../../../examples/web-container/workload.yaml");
+const WEB_CONTAINER_SCORE: &str = include_str!("../../../../examples/web-container/score.yaml");
+const WEB_CONTAINER_OVERLAY: &str = include_str!("../../../../examples/web-container/overlay.yaml");
+const WEB_CONTAINER_SERVER: &str = include_str!("../../../../examples/web-container/app/server.py");
+
+/// `doc` with its file read in, as porch sends it. A JSON string is a YAML
+/// double-quoted scalar.
+fn with_server_file(doc: &str) -> String {
+    let source = "        source: app/server.py\n";
+    assert!(doc.contains(source));
+    let content = serde_json::to_string(WEB_CONTAINER_SERVER).unwrap();
+    doc.replace(source, &format!("        content: {content}\n"))
+}
+
+/// `spec` without its secret variables, whose versions differ between
+/// deployments.
+fn secret_free(spec: &Value) -> Value {
+    let mut spec = spec.clone();
+    let variables = spec["containers"]["web"]["variables"]
+        .as_object_mut()
+        .unwrap();
+    variables.retain(|_, v| v.get("secret").is_none());
+    spec
+}
+
+/// `examples/web-container` from either of its forms, against definitions
+/// shaped like `examples/aws-platform`'s with `eks` and `database`: the
+/// cluster echoes its outputs, the namespace is the example's template, and
+/// the `kubernetes` class stores its resolved document (`openporch/none`).
+#[tokio::test]
+async fn the_example_web_container_deploys_on_kubernetes_from_either_form() {
+    let s = server().await;
+    s.app("shop").await;
+    for (ty, class) in [("workload", "kubernetes"), ("aws-policy", "s3")] {
+        let (st, b) = s
+            .post(
+                &format!("/orgs/acme/resources/types/{ty}/classes"),
+                &s.admin,
+                json!({"id": class}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{b}");
+    }
+    let defs = [
+        json!({"id": "base-env", "type": "base-env", "driver_type": "openporch/none", "criteria": [{}]}),
+        json!({"id": "eks-cluster", "type": "k8s-cluster", "driver_type": "openporch/echo",
+               "driver_inputs": {
+                   "values": {"name": "platform", "server": "https://eks.example", "ca_data": "Y2E="},
+                   "secret_refs": {"token": {"value": "eks-token-1"}}},
+               "criteria": [{}]}),
+        json!({"id": "k8s-namespace", "type": "k8s-namespace", "driver_type": "openporch/template",
+               "driver_inputs": {"values": {"templates": {
+                   "outputs": "namespace: ${context.app.id}-${context.env.id}"}}},
+               "criteria": [{}]}),
+        json!({"id": "kubernetes-workload", "type": "workload", "driver_type": "openporch/none",
+               "driver_inputs": {
+                   "values": {
+                       "cluster": "${resources.k8s-cluster.outputs.name}",
+                       "server": "${resources.k8s-cluster.outputs.server}",
+                       "ca_data": "${resources.k8s-cluster.outputs.ca_data}",
+                       "namespace": "${resources.k8s-namespace.outputs.namespace}"},
+                   "secrets": {"token": "${resources.k8s-cluster.outputs.token}"}},
+               "criteria": [{"class": "kubernetes"}]}),
+        json!({"id": "postgres", "type": "postgres", "driver_type": "openporch/template",
+               "driver_inputs": postgres(5432), "criteria": [{}]}),
+        json!({"id": "s3", "type": "s3", "driver_type": "openporch/echo",
+               "driver_inputs": {"values": {
+                   "bucket": "openporch-${context.res.guresid}", "region": "eu-north-1",
+                   "arn": "arn:aws:s3:::openporch-${context.res.guresid}"}},
+               "provision": {"aws-policy.s3": {"match_dependents": true}},
+               "criteria": [{}]}),
+        json!({"id": "s3-policy", "type": "aws-policy", "driver_type": "openporch/echo",
+               "driver_inputs": {"values": {
+                   "arn": "arn:aws:iam::111122223333:policy/openporch/openporch-${context.res.guresid}",
+                   "bucket_arn": "${resources.s3.default.outputs.arn}"}},
+               "criteria": [{"class": "s3"}]}),
+    ];
+    for def in defs {
+        let (st, b) = s.post("/orgs/acme/resources/defs", &s.admin, def).await;
+        assert_eq!(st, StatusCode::CREATED, "{b}");
+    }
+
+    let workload = "workload.kubernetes#modules.web-container";
+    let mut specs = Vec::new();
+    for (doc, overlay) in [
+        (with_server_file(WEB_CONTAINER), None),
+        (
+            with_server_file(WEB_CONTAINER_SCORE),
+            Some(WEB_CONTAINER_OVERLAY),
+        ),
+    ] {
+        let mut body = json!({"env": "development", "workload": doc});
+        if let Some(overlay) = overlay {
+            body["overlay"] = json!(overlay);
+        }
+        let (st, delta) = s.post(&format!("{APP}/deltas"), &s.admin, body).await;
+        assert_eq!(st, StatusCode::CREATED, "{delta}");
+        s.deploy_to("development", json!({"delta_id": delta["id"]}))
+            .await;
+        specs.push(inputs(&s, "development").await[workload]["spec"].clone());
+    }
+    // The Score form deploys the same workload; the database's secrets are
+    // at the version its second deployment wrote.
+    let (score, workload_form) = (secret_free(&specs[1]), secret_free(&specs[0]));
+    assert_eq!(
+        score, workload_form,
+        "the Score form deploys another workload"
+    );
+
+    let dev = s.active("development").await;
+    for d in [
+        "k8s-cluster.default#k8s-cluster",
+        "k8s-namespace.default#k8s-namespace",
+        "postgres.default#modules.web-container.externals.db",
+        "s3.default#modules.web-container.externals.files",
+        "aws-policy.s3#modules.web-container.externals.files",
+    ] {
+        assert!(dev.contains_key(d), "{d} missing: {:?}", dev.keys());
+    }
+    assert_eq!(
+        dev["k8s-namespace.default#k8s-namespace"]["outputs"]["namespace"],
+        "shop-development"
+    );
+    let variables = &specs[0]["containers"]["web"]["variables"];
+    assert_eq!(variables["PGHOST"], "db.internal");
+    assert_eq!(variables["PGPORT"], 5432);
+    assert_eq!(
+        variables["BUCKET"],
+        dev["s3.default#modules.web-container.externals.files"]["outputs"]["bucket"]
+    );
+    assert!(
+        variables["PGPASSWORD"].get("secret").is_some(),
+        "{variables}"
+    );
+    let file = &specs[0]["containers"]["web"]["files"]["/app/server.py"];
+    assert_eq!(file["content"], WEB_CONTAINER_SERVER);
+    let rendered = serde_json::to_string(&(&dev, &specs)).unwrap();
+    assert!(!rendered.contains("change-me") && !rendered.contains("eks-token-1"));
+}

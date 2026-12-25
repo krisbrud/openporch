@@ -284,6 +284,57 @@ pub(crate) async fn score(session: &Session, cmd: ScoreCmd, io: &mut Io<'_>) -> 
     workload_deploy(session, args, true, io).await
 }
 
+/// `text`, the document read from `file`, with every container file that
+/// names a local `source` given its `content` instead, read relative to the
+/// document's directory (the current one for standard input), as Score
+/// tools do: the server never reads local files. A document without such
+/// files is returned as it is. Overlays hold no files, so they need no such
+/// step.
+pub(crate) fn inline_sources(text: String, file: &std::path::Path) -> Result<String, String> {
+    let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(&text) else {
+        // The server reports what is wrong with the document.
+        return Ok(text);
+    };
+    let base = match file.parent() {
+        Some(dir) if file != std::path::Path::new("-") => dir.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let mut changed = false;
+    if let Some(containers) = doc.get_mut("containers").and_then(Value::as_object_mut) {
+        for (name, container) in containers {
+            let Some(files) = container.get_mut("files").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            for (target, f) in files {
+                let Some(entry) = f.as_object_mut() else {
+                    continue;
+                };
+                let Some(source) = entry.get("source").and_then(Value::as_str) else {
+                    continue;
+                };
+                if entry.contains_key("content") {
+                    // The server refuses both; it says which file.
+                    continue;
+                }
+                let path = base.join(source);
+                let content = std::fs::read_to_string(&path).map_err(|e| {
+                    format!(
+                        "file `{target}` of container `{name}`: reading `{}`: {e}",
+                        path.display()
+                    )
+                })?;
+                entry.remove("source");
+                entry.insert("content".into(), Value::String(content));
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(text);
+    }
+    serde_json::to_string(&doc).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 async fn workload_deploy(
     session: &Session,
     WorkloadDeployArgs { source: args, run }: WorkloadDeployArgs,
@@ -292,7 +343,7 @@ async fn workload_deploy(
 ) -> Result<(), String> {
     let client = session.client()?;
     let env = session.env()?.to_owned();
-    let workload = read_text(&args.file, io)?;
+    let workload = inline_sources(read_text(&args.file, io)?, &args.file)?;
     if score_only {
         let version = serde_yaml_ng::from_str::<Value>(&workload)
             .ok()

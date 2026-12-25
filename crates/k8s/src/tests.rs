@@ -548,3 +548,77 @@ fn render_checks_run_before_placeholders_resolve() {
     .unwrap_err();
     assert!(e.0.contains("port"), "{e}");
 }
+
+/// `examples/web-container` as either form, with its file read in as porch
+/// reads it.
+fn web_container(doc: &str, overlay: Option<&str>) -> openporch_core::workload::Workload {
+    let mut v: Value = serde_yaml_ng::from_str(doc).unwrap();
+    let file = &mut v["containers"]["web"]["files"]["/app/server.py"];
+    assert_eq!(file["source"], "app/server.py");
+    file.as_object_mut().unwrap().remove("source");
+    file["content"] = json!(include_str!(
+        "../../../examples/web-container/app/server.py"
+    ));
+    openporch_core::workload::Workload::parse(&v.to_string(), overlay).unwrap()
+}
+
+#[test]
+fn the_web_container_example_renders_from_either_form() {
+    let workload = web_container(
+        include_str!("../../../examples/web-container/workload.yaml"),
+        None,
+    );
+    let score = web_container(
+        include_str!("../../../examples/web-container/score.yaml"),
+        Some(include_str!("../../../examples/web-container/overlay.yaml")),
+    );
+    assert_eq!(score, workload);
+    assert_eq!(workload.class().as_str(), "kubernetes");
+
+    // The spec the driver gets: placeholders resolved, the password a secret.
+    let mut spec = serde_json::to_value(&workload).unwrap();
+    let variables = &mut spec["containers"]["web"]["variables"];
+    for (key, value) in [
+        ("BUCKET", "openporch-0123"),
+        ("PGHOST", "db.internal"),
+        ("PGPORT", "5432"),
+        ("PGDATABASE", "shop"),
+        ("PGUSER", "shop"),
+        ("PGPASSWORD", "pg-password-1"),
+    ] {
+        assert!(variables[key].as_str().unwrap().starts_with("${resources."));
+        variables[key] = json!(value);
+    }
+    preflight(&spec).unwrap();
+    let secret = vec![vec![
+        "containers".to_owned(),
+        "web".to_owned(),
+        "variables".to_owned(),
+        "PGPASSWORD".to_owned(),
+    ]];
+    let mut input = input(&spec, &secret);
+    input.workload = "web-container";
+    let rendered = render(&input).unwrap();
+    let kinds: Vec<&str> = rendered
+        .objects
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["Secret", "ConfigMap", "Deployment", "Service"]);
+    let text = serde_json::to_string(&rendered.objects).unwrap();
+    let config = &rendered.objects[1]["data"];
+    assert!(
+        config
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v.as_str().unwrap().contains("def sign_in")),
+        "{config}"
+    );
+    let deployment = &rendered.objects[2];
+    let container = &deployment["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["command"], json!(["python", "/app/server.py"]));
+    assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/health");
+    // The password only in the Secret, base64-encoded.
+    assert!(!text.contains("pg-password-1"), "{text}");
+}

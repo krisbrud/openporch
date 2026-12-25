@@ -133,6 +133,84 @@ resource "openporch_resource_definition_criteria" "workload_none" {
   resource_definition_id = openporch_resource_definition.workload_none.id
 }
 
+# --- Kubernetes ---------------------------------------------------------------
+
+# With `eks`, `class: kubernetes` workloads run on the cluster, each
+# environment in the namespace `<app>-<env>`. The cluster and namespace
+# resources enter an environment's graph only through the workload
+# definition's references, so environments without such workloads never see
+# them.
+resource "openporch_resource_class" "kubernetes" {
+  count         = local.eks ? 1 : 0
+  resource_type = "workload"
+  id            = "kubernetes"
+  description   = "Containers on the platform's EKS cluster"
+}
+
+# The cluster's endpoint, CA and a fresh token, minted with the platform's
+# role before each use.
+resource "openporch_resource_definition" "eks_cluster" {
+  count          = local.eks ? 1 : 0
+  id             = "eks-cluster"
+  name           = "EKS cluster"
+  type           = "k8s-cluster"
+  driver_type    = "openporch/k8s-cluster-eks"
+  driver_account = openporch_cloud_account.aws.id
+  driver_inputs = merge(
+    { name = var.eks.cluster_name, region = var.aws_region },
+    { for k, v in { loadbalancer = try(var.eks.loadbalancer, null) } : k => v if v != null },
+  )
+  depends_on = [aws_iam_role_policy.eks, aws_eks_access_policy_association.openporch]
+}
+
+resource "openporch_resource_definition_criteria" "eks_cluster" {
+  count                  = local.eks ? 1 : 0
+  resource_definition_id = openporch_resource_definition.eks_cluster[0].id
+}
+
+# One namespace per application and environment. The workload driver creates
+# it on first use and never deletes it.
+resource "openporch_resource_definition" "namespace" {
+  count       = local.eks ? 1 : 0
+  id          = "k8s-namespace"
+  name        = "Namespace per environment"
+  type        = "k8s-namespace"
+  driver_type = "openporch/template"
+  driver_inputs = {
+    templates = {
+      outputs = "namespace: $${context.app.id}-$${context.env.id}"
+    }
+  }
+}
+
+resource "openporch_resource_definition_criteria" "namespace" {
+  count                  = local.eks ? 1 : 0
+  resource_definition_id = openporch_resource_definition.namespace[0].id
+}
+
+resource "openporch_resource_definition" "kubernetes" {
+  count       = local.eks ? 1 : 0
+  id          = "kubernetes-workload"
+  name        = "Containers on EKS"
+  type        = "workload"
+  driver_type = "openporch/kubernetes"
+  driver_inputs = {
+    cluster   = "$${resources.k8s-cluster.outputs.name}"
+    server    = "$${resources.k8s-cluster.outputs.server}"
+    ca_data   = "$${resources.k8s-cluster.outputs.ca_data}"
+    namespace = "$${resources.k8s-namespace.outputs.namespace}"
+  }
+  driver_secrets = {
+    token = "$${resources.k8s-cluster.outputs.token}"
+  }
+}
+
+resource "openporch_resource_definition_criteria" "kubernetes" {
+  count                  = local.eks ? 1 : 0
+  resource_definition_id = openporch_resource_definition.kubernetes[0].id
+  class                  = openporch_resource_class.kubernetes[0].id
+}
+
 # --- Serverless dependencies ------------------------------------------------
 
 # Each dependency co-provisions an `aws-policy` of a class named after its
