@@ -203,12 +203,89 @@ resource "openporch_resource_definition" "kubernetes" {
   driver_secrets = {
     token = "$${resources.k8s-cluster.outputs.token}"
   }
+  # Each workload waits for its own ServiceAccount, which its pods run as.
+  provision = {
+    "k8s-service-account.default" = { is_dependent = true }
+  }
 }
 
 resource "openporch_resource_definition_criteria" "kubernetes" {
   count                  = local.eks ? 1 : 0
   resource_definition_id = openporch_resource_definition.kubernetes[0].id
   class                  = openporch_resource_class.kubernetes[0].id
+}
+
+# The workload's ServiceAccount, named after the workload, which the workload
+# driver applies in its namespace and sets on its pods. It reads the
+# workload's role, so it comes after the role and its Pod Identity
+# association: EKS gives pods credentials only if the association exists when
+# they start.
+resource "openporch_resource_definition" "service_account" {
+  count       = local.eks ? 1 : 0
+  id          = "k8s-service-account"
+  name        = "ServiceAccount per workload"
+  type        = "k8s-service-account"
+  driver_type = "openporch/template"
+  driver_inputs = {
+    # `modules.<workload>`; the role's association names `<workload>`.
+    workload = "$${context.res.id}"
+    role     = "$${resources.aws-role.outputs.arn}"
+    templates = {
+      init      = "name: \"{{ driver.values.workload | replace('modules.', '') }}\""
+      outputs   = "name: \"{{ init.name }}\""
+      manifests = <<-YAML
+        service-account:
+          location: namespace
+          data:
+            apiVersion: v1
+            kind: ServiceAccount
+            metadata:
+              name: "{{ init.name }}"
+              annotations:
+                openporch.dev/aws-role: "{{ driver.values.role }}"
+        pod:
+          location: pod
+          data:
+            serviceAccountName: "{{ init.name }}"
+      YAML
+    }
+  }
+}
+
+resource "openporch_resource_definition_criteria" "service_account" {
+  count                  = local.eks ? 1 : 0
+  resource_definition_id = openporch_resource_definition.service_account[0].id
+}
+
+# The workload's IAM role, which EKS Pod Identity gives its pods, with the
+# policies its tables, queues and buckets co-provision attached: the selector
+# lists the ARN of every `aws-policy` the workload depends on.
+resource "openporch_resource_definition" "pod_role" {
+  count          = local.eks ? 1 : 0
+  id             = "eks-pod-role"
+  name           = "IAM role for a workload's pods"
+  type           = "aws-role"
+  driver_type    = "openporch/opentofu"
+  driver_account = openporch_cloud_account.aws.id
+  driver_inputs = {
+    source = merge(local.module, { path = "examples/modules/eks-pod-role" })
+    variables = {
+      name                 = "${var.name_prefix}-$${context.res.guresid}"
+      workload             = "$${context.res.id}"
+      cluster_name         = "$${resources.k8s-cluster.outputs.name}"
+      namespace            = "$${resources.k8s-namespace.outputs.namespace}"
+      policy_arns          = "$${resources.workload>aws-policy.outputs.arn}"
+      iam_path             = local.iam_path
+      permissions_boundary = aws_iam_policy.boundary.arn
+      tags                 = local.tags
+    }
+  }
+  depends_on = [aws_iam_role_policy.eks]
+}
+
+resource "openporch_resource_definition_criteria" "pod_role" {
+  count                  = local.eks ? 1 : 0
+  resource_definition_id = openporch_resource_definition.pod_role[0].id
 }
 
 # --- Serverless dependencies ------------------------------------------------

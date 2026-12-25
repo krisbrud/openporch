@@ -619,3 +619,78 @@ resources: {x: {type: acme/flags}}
     );
     assert!(e.to_string().contains("${secrets.foo}"));
 }
+
+/// A workload that waits for its own role, whose definition lists the
+/// policies the workload's tables and buckets co-provision.
+fn role_graph(role_values: Value) -> Result<ResourceGraph, GraphError> {
+    let mut defs = base_defs();
+    defs[0] = json!({
+        "id": "none-workload", "type": "workload", "driver_type": "openporch/echo", "criteria": [{}],
+        "provision": {"aws-role": {"is_dependent": true}}
+    });
+    defs[4] = json!({
+        "id": "s3", "type": "s3", "driver_type": "openporch/echo", "criteria": [{}],
+        "provision": {"aws-policy": {"match_dependents": true}}
+    });
+    defs[7] = json!({
+        "id": "ddb", "type": "dynamodb-table", "driver_type": "openporch/echo", "criteria": [{}],
+        "provision": {"aws-policy": {"match_dependents": true}}
+    });
+    defs[8] = def("policy", "aws-policy", json!({}));
+    defs.push(def("role", "aws-role", role_values));
+    let w = r#"
+apiVersion: openporch.dev/v1
+kind: Workload
+metadata: {name: web}
+containers: {web: {image: nginx}}
+resources: {orders: {type: dynamodb-table}, files: {type: s3}}
+"#;
+    Fixture::new(defs).build(&set_of(&[w]))
+}
+
+#[test]
+fn a_selector_depends_on_what_it_lists() {
+    let g =
+        role_graph(json!({"policies": "${resources.workload>aws-policy.outputs.arn}"})).unwrap();
+    let role = "aws-role.default#modules.web";
+    assert_eq!(
+        deps(&g, role),
+        [
+            "aws-policy.default#modules.web.externals.files",
+            "aws-policy.default#modules.web.externals.orders",
+        ]
+    );
+    // The workload still waits for the role, which comes after the policies.
+    assert!(
+        deps(&g, "workload.default#modules.web")
+            .iter()
+            .any(|d| d == role)
+    );
+    // With a class, only that class is listed; here there is none.
+    let g = role_graph(json!({"p": "${resources['workload>aws-policy.s3'].outputs.arn}"})).unwrap();
+    assert!(deps(&g, role).is_empty());
+}
+
+#[test]
+fn a_selector_needs_its_anchor_in_the_graph() {
+    let e = role_graph(json!({"p": "${resources.workload#modules.api>aws-policy.outputs.arn}"}))
+        .unwrap_err();
+    assert!(
+        matches!(&e, GraphError::Selector { reason, .. } if reason.contains("no `workload` resource `modules.api`")),
+        "{e}"
+    );
+}
+
+#[test]
+fn selectors_are_refused_in_provision_params() {
+    let mut defs = base_defs();
+    defs[7] = json!({
+        "id": "ddb", "type": "dynamodb-table", "driver_type": "openporch/echo", "criteria": [{}],
+        "provision": {"aws-policy": {"params": {"p": "${resources.workload>s3.outputs.arn}"}}}
+    });
+    defs[8] = def("policy", "aws-policy", json!({}));
+    let e = Fixture::new(defs)
+        .build(&set_of(&[TABLE_WORKLOAD]))
+        .unwrap_err();
+    assert!(matches!(&e, GraphError::Selector { .. }), "{e}");
+}

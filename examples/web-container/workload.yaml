@@ -26,6 +26,7 @@ containers:
       PORT: "8080"
       GREETING: Hello from a container on Kubernetes
       BUCKET: ${resources.files.bucket}
+      BUCKET_REGION: ${resources.files.region}
       PGHOST: ${resources.db.host}
       PGPORT: ${resources.db.port}
       PGDATABASE: ${resources.db.name}

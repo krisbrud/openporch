@@ -45,16 +45,27 @@ workload.kubernetes#modules.web-container
 ├── k8s-namespace.default#k8s-namespace        (<app>-<env>)
 ├── postgres.default#modules.web-container.externals.db
 ├── s3.default#modules.web-container.externals.files
-└── aws-policy.s3#modules.web-container.externals.files
+├── aws-policy.s3#modules.web-container.externals.files
+└── k8s-service-account.default#modules.web-container   (ServiceAccount web-container)
+    └── aws-role.default#modules.web-container          (IAM role, Pod Identity association)
 ```
 
 ### AWS permissions
 
-The bucket's access policy is co-provisioned, as for a Lambda function, but
-nothing attaches it to the pod: this release gives pods no AWS credentials.
-The pod can read the bucket's name, not its objects. To give pods access,
-attach the policy to a role yourself and associate the role with the
-namespace's `default` service account through EKS Pod Identity.
+The bucket's access policy is co-provisioned, as for a Lambda function. The
+workload gets its own IAM role, `aws-role`, with every such policy attached:
+the platform's role definition lists them with the selector
+`${resources.workload>aws-policy.outputs.arn}`. EKS Pod Identity gives the role
+to pods that run as the ServiceAccount `web-container`, which the
+`k8s-service-account` resource adds to the namespace and to the pod spec. It
+comes after the role and its association, since EKS gives a pod credentials
+only if the association exists when the pod starts.
+
+The server writes `openporch-check.txt` to the bucket and reads it back with
+those credentials, signing the requests itself, and its readiness probe
+passes only when that works and the database accepts the sign-in. The cluster
+needs the EKS Pod Identity Agent: the `eks-pod-identity-agent` add-on, which
+the platform installs with `eks.pod_identity_agent = true`, or EKS Auto Mode.
 
 ## Deploy
 

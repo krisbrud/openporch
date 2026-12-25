@@ -18,8 +18,10 @@
 # platform adds for its role and the namespace `web<hex>-e2e`, which the test
 # deletes at the end since openporch keeps namespaces. It must be in
 # AWS_REGION, accept access entries (authentication mode API or
-# API_AND_CONFIG_MAP), run nodes that use the cluster security group, as
-# managed node groups do, and reach Docker Hub for `python:3.13-alpine`.
+# API_AND_CONFIG_MAP), run the EKS Pod Identity Agent (the add-on, or Auto
+# Mode), run nodes that use the cluster security group, as managed node groups
+# do, and reach Docker Hub for `python:3.13-alpine`. The test also checks that
+# the pod writes to its bucket with the role openporch gave it.
 #
 # It creates real, billed resources (an RDS instance for about half an hour),
 # so it runs only when OPENPORCH_E2E_AWS_ACCOUNT names the account the current
@@ -82,6 +84,13 @@ case "$(jq -r '.cluster.accessConfig.authenticationMode // "CONFIG_MAP"' <<<"$de
   API | API_AND_CONFIG_MAP) ;;
   *) echo "the cluster $cluster does not accept access entries; set its authentication mode to API_AND_CONFIG_MAP" >&2; exit 2 ;;
 esac
+# Pods get the workload's role through EKS Pod Identity: the add-on, or Auto
+# Mode, which runs it built in.
+if [ "$(jq -r '.cluster.computeConfig.enabled // false' <<<"$described")" != true ] &&
+  ! aws eks describe-addon --cluster-name "$cluster" --addon-name eks-pod-identity-agent >/dev/null 2>&1; then
+  echo "the cluster $cluster runs no EKS Pod Identity Agent; install the eks-pod-identity-agent add-on" >&2
+  exit 2
+fi
 vpc=$(jq -r .cluster.resourcesVpcConfig.vpcId <<<"$described")
 subnets=$(jq -c .cluster.resourcesVpcConfig.subnetIds <<<"$described")
 cluster_sg=$(jq -r .cluster.resourcesVpcConfig.clusterSecurityGroupId <<<"$described")
@@ -309,7 +318,7 @@ jq -e --arg ns "$namespace" '.workloads | length == 1 and (.[0].status
     and (.pods | length >= 1 and all(.phase == "Running" and .ready)))' "$work/runtime.json" >/dev/null ||
   fail "unexpected runtime status: $runtime"
 
-step "Check the pod signed in to the database and has the bucket"
+step "Check the pod signed in to the database and wrote to its bucket with its own role"
 kubectl -n "$namespace" get deployment web-container -o json >"$work/deployment.json" || fail "no Deployment web-container in $namespace"
 kubectl -n "$namespace" port-forward service/web-container 18080:80 >"$work/forward.log" 2>&1 &
 forward_pid=$!
@@ -321,10 +330,18 @@ done
 kill "$forward_pid" 2>/dev/null
 forward_pid=
 echo "$answer" >"$work/answer.json"
-jq -e '.database == "ok" and (.bucket | startswith("'"$prefix"'-")) and (.greeting | test("Kubernetes"))' \
+jq -e '.database == "ok" and .storage == "ok" and (.bucket | startswith("'"$prefix"'-")) and (.greeting | test("Kubernetes"))' \
   "$work/answer.json" >/dev/null || fail "unexpected answer from the pod: $answer"
 bucket_name=$(jq -r .bucket "$work/answer.json")
-aws s3api head-bucket --bucket "$bucket_name" || fail "the bucket $bucket_name does not exist"
+aws s3api head-object --bucket "$bucket_name" --key openporch-check.txt >/dev/null ||
+  fail "the pod's object is not in the bucket $bucket_name"
+# The pods run as the workload's ServiceAccount, which EKS Pod Identity maps
+# to the workload's role.
+[ "$(jq -r .spec.template.spec.serviceAccountName "$work/deployment.json")" = web-container ] ||
+  fail "the pods do not run as the ServiceAccount web-container"
+aws eks list-pod-identity-associations --cluster-name "$cluster" --namespace "$namespace" \
+  --service-account web-container --query 'associations[0].associationArn' --output text | grep -q '^arn:' ||
+  fail "no Pod Identity association for web-container in $namespace"
 
 step "Deploy the same workload from score.yaml with its overlay"
 porch score deploy -f "$repo/examples/web-container/score.yaml" \

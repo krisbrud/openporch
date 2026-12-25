@@ -303,3 +303,44 @@ resources: {{orders: {{type: dynamodb-table, id: orders}}}}
     );
     assert!(f.active("aws-policy.default#shared.orders").await.is_some());
 }
+
+#[tokio::test]
+async fn a_workloads_role_lists_the_policies_it_uses() {
+    let f = Fixture::new().await;
+    let fake = Fake::with(&[]);
+    // The table co-provisions a policy the workload waits for; the workload
+    // co-provisions a role it waits for, which lists the workload's policies.
+    let mut defs = coprovisioning(json!({"match_dependents": true}), json!({}));
+    defs.retain(|d| d.id.as_str() != "none-workload");
+    for def in [
+        json!({
+            "id": "none-workload", "type": "workload", "driver_type": "openporch/echo",
+            "criteria": [{}], "provision": {"aws-role": {"is_dependent": true}},
+        }),
+        json!({
+            "id": "role", "type": "aws-role", "driver_type": "openporch/echo", "criteria": [{}],
+            "driver_inputs": {"values": {"policies": "${resources.workload>aws-policy.outputs.host}"}},
+        }),
+    ] {
+        defs.push(serde_json::from_value(def).unwrap());
+    }
+    let deployment = f.accept_set(Some(TABLE_WORKLOAD), defs).await.unwrap();
+    let outcomes = planner(&f, &fake, fast()).run(deployment).await;
+    assert!(
+        outcomes.values().all(|o| *o == Outcome::Provisioned),
+        "{outcomes:?}"
+    );
+    const ROLE: &str = "aws-role.default#modules.web";
+    let order = started(&fake);
+    let at = |d: &str| order.iter().position(|x| x == d).unwrap();
+    assert!(
+        at(POLICY) < at(ROLE) && at(ROLE) < at(WORKLOAD),
+        "{order:?}"
+    );
+    assert_eq!(
+        fake.job(ROLE).inputs.values,
+        json!({"policies": ["aws-policy.internal"]})
+    );
+    let recorded = f.active(ROLE).await.unwrap().dependencies;
+    assert_eq!(recorded, [POLICY.to_owned()]);
+}

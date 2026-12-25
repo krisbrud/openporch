@@ -1807,6 +1807,12 @@ fn scope_for(deployment: &Deployment, node: &Node, done: &BTreeMap<Descriptor, D
             .collect::<Vec<ResourceTypeId>>(),
         values: deployment.values.clone(),
         pod_refs: node.driver_type == openporch_core::catalog::KUBERNETES_DRIVER,
+        depends_on: deployment
+            .graph
+            .nodes
+            .values()
+            .map(|n| (n.descriptor.clone(), n.depends_on.clone()))
+            .collect(),
         ..MapScope::default()
     };
     let d = &node.descriptor;

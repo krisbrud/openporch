@@ -1584,6 +1584,24 @@ inputs of `openporch/opentofu`, `openporch/k8s-cluster-static`,
 `openporch/k8s-cluster-eks` and `openporch/kubernetes` when a definition is
 written; other drivers' inputs are checked when they run.
 
+### Selectors
+
+Driver inputs read another resource's outputs with
+`${resources.<type>[.<class>][#<id>].outputs.<name>}`. A selector,
+`${resources.<anchor>><type>[.<class>].outputs.<name>}`, instead lists that
+output of every `<type>` resource (of `<class>`, when given) the anchor
+depends on directly, as a JSON array ordered by descriptor, and the resource
+using it depends on each one. The anchor is `<type>[.<class>][#<id>]`: without
+an ID it is the resource with the referencing resource's ID, of any class
+unless one is named, and it must name exactly one resource of the graph. So in
+a role co-provisioned by a workload,
+`${resources.workload>aws-policy.outputs.arn}` lists the ARN of every policy
+that workload uses; [Kubernetes](kubernetes.md#aws-access-for-pods) gives pods
+their AWS access that way. A selector lists plain outputs only, and is
+refused in `provision.params`. Write the bracket form,
+`${resources['workload.kubernetes>aws-policy.s3'].outputs.arn}`, when both
+sides name a class.
+
 ```http
 POST /orgs/acme/resources/defs
 Authorization: Bearer $ADMIN_TOKEN

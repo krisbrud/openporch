@@ -308,8 +308,9 @@ none is open.
 |---|---|---|
 | Composite string | covered | `crates/core/src/placeholder.rs::composite_string` |
 | Unknown root | covered | `crates/core/src/placeholder.rs::unknown_root_names_placeholder_and_location`, `crates/core/src/graph/tests.rs::unknown_types_and_bad_placeholders_fail` |
-| Namespace from context | deferred | `k8s-namespace` is group 9 (context composition itself: `crates/core/src/placeholder.rs::composite_string`, `crates/core/src/placeholder.rs::context_keys`) |
+| Namespace from context | covered | `crates/server/src/tests/e2e.rs::the_example_web_container_deploys_on_kubernetes_from_either_form` (the `k8s-namespace` template `${context.app.id}-${context.env.id}` gives `shop-development`), `crates/core/src/placeholder.rs::context_keys` |
 | Cloud account from a config resource | covered | `crates/core/src/placeholder.rs::guresid_and_account`, `crates/engine/src/planner/tests.rs::independent_branches_run_in_parallel` (route's `driver_account` from `${resources.dns.account}`) |
+| Policies a workload uses | covered | `crates/engine/src/planner/tests/coprovision.rs::a_workloads_role_lists_the_policies_it_uses`, `crates/core/src/graph/tests.rs::a_selector_depends_on_what_it_lists`, `crates/core/src/placeholder.rs::selectors_list_the_anchors_dependencies`, `crates/core/src/graph/tests.rs::selectors_are_refused_in_provision_params`, `crates/server/src/tests/e2e.rs::the_example_web_container_deploys_on_kubernetes_from_either_form` |
 | Whole-value object | covered | `crates/core/src/placeholder.rs::whole_value_keeps_json_type` |
 | Secret in a value input | covered | `crates/core/src/placeholder.rs::secret_in_value_input_fails` |
 | Shared DNS host in a variable | covered | `crates/core/src/placeholder.rs::shared_dns_host_in_a_variable`, `crates/server/src/tests/e2e.rs::a_shared_dns_name_is_its_own_resource_in_each_environment` (the container variable carries each environment's provisioned host) |
@@ -434,4 +435,4 @@ none is open.
 
 ## Totals
 
-274 scenarios: 261 covered, 10 manual, 3 deferred, 0 gaps.
+275 scenarios: 263 covered, 10 manual, 2 deferred, 0 gaps.

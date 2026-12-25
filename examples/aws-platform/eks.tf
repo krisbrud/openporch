@@ -17,6 +17,29 @@ data "aws_iam_policy_document" "eks" {
     actions   = ["eks:DescribeCluster"]
     resources = ["${local.arn}:eks:${var.aws_region}:${local.account}:cluster/${var.eks.cluster_name}"]
   }
+  # Each workload's role reaches its pods through a Pod Identity association
+  # on this cluster (examples/modules/eks-pod-role).
+  statement {
+    sid = "PodIdentityAssociations"
+    actions = [
+      "eks:CreatePodIdentityAssociation", "eks:DescribePodIdentityAssociation", "eks:UpdatePodIdentityAssociation",
+      "eks:DeletePodIdentityAssociation", "eks:ListPodIdentityAssociations", "eks:TagResource", "eks:UntagResource",
+    ]
+    resources = [
+      "${local.arn}:eks:${var.aws_region}:${local.account}:cluster/${var.eks.cluster_name}",
+      "${local.arn}:eks:${var.aws_region}:${local.account}:podidentityassociation/${var.eks.cluster_name}/*",
+    ]
+  }
+  statement {
+    sid       = "PassRolesToPods"
+    actions   = ["iam:PassRole"]
+    resources = [local.roles]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["pods.eks.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "eks" {
@@ -45,6 +68,15 @@ resource "aws_eks_access_policy_association" "openporch" {
     type = "cluster"
   }
   depends_on = [aws_eks_access_entry.openporch]
+}
+
+# EKS Pod Identity gives each workload's pods its role through this add-on.
+# A cluster that runs it already, or runs EKS Auto Mode, leaves
+# `pod_identity_agent` unset.
+resource "aws_eks_addon" "pod_identity_agent" {
+  count        = local.eks && try(var.eks.pod_identity_agent, false) ? 1 : 0
+  cluster_name = var.eks.cluster_name
+  addon_name   = "eks-pod-identity-agent"
 }
 
 # With `database` too, pods reach the PostgreSQL instances from the cluster's
