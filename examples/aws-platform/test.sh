@@ -201,13 +201,24 @@ for address in 'aws_iam_role_policy.eks[0]' 'aws_eks_access_entry.openporch[0]' 
 done
 # The namespace and workload definitions need no EKS, so they are applied:
 # the server checks their driver inputs when they are written. The cluster's
-# definition waits for the access entry and is only planned.
+# definition waits for the access entry, so it is checked below.
 applying=1
 tofu apply -no-color -input=false -auto-approve "${eks_vars[@]}" \
   -target 'openporch_resource_definition_criteria.namespace[0]' \
-  -target 'openporch_resource_definition_criteria.kubernetes[0]' >"$work/eks-apply.log" 2>&1 ||
+  -target 'openporch_resource_definition_criteria.kubernetes[0]' \
+  -target 'openporch_cloud_account.aws' >"$work/eks-apply.log" 2>&1 ||
   { cat "$work/eks-apply.log" >&2; fail "the server refused the eks variant's Kubernetes definitions"; }
 [ "$(api resources/defs/kubernetes-workload | jq -r .driver_type)" = openporch/kubernetes ] || fail "no kubernetes-workload definition"
+# The cluster's definition, as planned, is posted by hand: the server checks
+# its inputs without calling EKS.
+tofu plan -no-color -input=false -out "$work/eks.plan" "${eks_vars[@]}" >/dev/null || fail "the eks variant does not plan"
+cluster_def=$(tofu show -json "$work/eks.plan" | jq -c '.resource_changes[]
+  | select(.address == "openporch_resource_definition.eks_cluster[0]") | .change.after
+  | {id, type, driver_type, driver_account, driver_inputs: {values: .driver_inputs}}')
+[ "$(jq -r .driver_inputs.values.name <<<"$cluster_def")" = sandbox ] || fail "the planned cluster definition: $cluster_def"
+post resources/defs "$cluster_def" >/dev/null || fail "the server refused the planned cluster definition: $cluster_def"
+curl -sf -X DELETE -H @"$work/auth" "$OPENPORCH_URL/orgs/acme/resources/defs/eks-cluster" >/dev/null ||
+  fail "could not delete the posted cluster definition"
 tofu destroy -no-color -input=false -auto-approve "${eks_vars[@]}" >/dev/null || fail "the eks variant did not destroy"
 applying=
 
