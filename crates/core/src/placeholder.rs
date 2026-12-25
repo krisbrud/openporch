@@ -8,7 +8,7 @@
 //! [`SecretExpr`], which the executor renders after authorizing the references, and
 //! only into a secret sink.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -387,6 +387,21 @@ pub enum Expr {
         /// What is read from it.
         field: ResourceField,
     },
+    /// `${resources.<anchor>><type>[.<class>].outputs.<path>}`: the output at
+    /// `path` of every resource of `<type>` (and `<class>`, when given) that
+    /// the anchor resource depends on directly, as a list ordered by
+    /// descriptor. An anchor without an ID takes the referrer's; one without
+    /// a class matches any class, unless its type is implicit.
+    Select {
+        /// The resource whose dependencies are listed.
+        anchor: ResourceRef,
+        /// The type of the dependencies listed.
+        ty: ResourceTypeId,
+        /// Their class, when only one is listed.
+        class: Option<ClassId>,
+        /// The output read from each.
+        path: Vec<Segment>,
+    },
     /// `${externals.<key>.<path>}`
     Externals {
         /// The workload's private dependency key.
@@ -449,6 +464,12 @@ impl Expr {
                 "workloads cannot use `context` placeholders; use `values` for environment configuration",
             )),
             "resources" if definition => {
+                if let Some(select) = parse_selector(&segs[1..])? {
+                    if dialect == Dialect::DriverAccount {
+                        return Err(not_here("selectors are only allowed in driver inputs"));
+                    }
+                    return Ok(select);
+                }
                 let (target, field) = parse_resource_ref(&segs[1..])?;
                 if field == ResourceField::Account && dialect != Dialect::DriverAccount {
                     return Err(not_here("`.account` is only allowed in `driver_account`"));
@@ -501,6 +522,99 @@ fn names(segs: &[Segment]) -> Option<Vec<String>> {
             _ => None,
         })
         .collect()
+}
+
+/// Parses `<anchor>><type>[.<class>].outputs.<path>`, or returns `None` when
+/// the reference names no selector.
+fn parse_selector(segs: &[Segment]) -> Result<Option<Expr>, PlaceholderErrorKind> {
+    let syntax = |m: &str| PlaceholderErrorKind::Syntax(m.to_owned());
+    let expected = "expected `resources.<type>[.<class>][#<id>]><type>[.<class>].outputs.<name>`";
+    let is_outputs = |s: &Segment| matches!(s, Segment::Name(n) if n == "outputs");
+    let (text, rest) = match segs.first() {
+        Some(Segment::Quoted(q)) if q.contains('>') => (q.clone(), &segs[1..]),
+        Some(Segment::Name(_)) => {
+            let Some(n) = segs.iter().position(is_outputs) else {
+                return Ok(None);
+            };
+            let Some(parts) = names(&segs[..n]) else {
+                return Ok(None);
+            };
+            let text = parts.join(".");
+            if !text.contains('>') {
+                return Ok(None);
+            }
+            (text, &segs[n..])
+        }
+        _ => return Ok(None),
+    };
+    let Some((anchor, target)) = text.split_once('>') else {
+        return Ok(None);
+    };
+    if target.contains('>') || target.contains('#') {
+        return Err(syntax(
+            "a selector lists one type of dependency, with no ID",
+        ));
+    }
+    let anchor = ResourceRef::parse(anchor).map_err(|e| syntax(&e.to_string()))?;
+    let target = ResourceRef::parse(target).map_err(|e| syntax(&e.to_string()))?;
+    let path = match rest.split_first() {
+        Some((s, path)) if is_outputs(s) && !path.is_empty() => path.to_vec(),
+        _ => return Err(syntax(expected)),
+    };
+    Ok(Some(Expr::Select {
+        anchor,
+        ty: target.ty,
+        class: target.class,
+        path,
+    }))
+}
+
+/// The resource a selector's anchor names, among `nodes`, seen from
+/// `referrer`. An omitted ID is the referrer's, or, for an implicit type when
+/// no such resource exists, the type's own; an omitted class matches any
+/// class. Exactly one resource must match.
+pub fn select_anchor<'a>(
+    nodes: impl IntoIterator<Item = &'a Descriptor>,
+    anchor: &ResourceRef,
+    referrer: &Descriptor,
+    implicit: bool,
+) -> Result<Descriptor, String> {
+    let candidates: Vec<&Descriptor> = nodes
+        .into_iter()
+        .filter(|n| n.ty == anchor.ty && anchor.class.as_ref().is_none_or(|c| &n.class == c))
+        .collect();
+    let mut ids = Vec::new();
+    match &anchor.id {
+        Some(id) => ids.push(id.clone()),
+        None => {
+            ids.push(referrer.id.clone());
+            if implicit {
+                ids.push(anchor.resolve(referrer, true).id);
+            }
+        }
+    }
+    for id in &ids {
+        let found: Vec<&&Descriptor> = candidates.iter().filter(|n| &n.id == id).collect();
+        match found.as_slice() {
+            [d] => return Ok((**d).clone()),
+            [] => {}
+            _ => {
+                return Err(format!(
+                    "several `{}` resources `{id}` are in the graph; name the class",
+                    anchor.ty
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "no `{}` resource `{}` is in the graph",
+        anchor.ty, ids[0]
+    ))
+}
+
+/// Whether `d` is of the type and, when given, class a selector lists.
+pub fn selects(d: &Descriptor, ty: &ResourceTypeId, class: Option<&ClassId>) -> bool {
+    &d.ty == ty && class.is_none_or(|c| &d.class == c)
 }
 
 fn parse_resource_ref(
@@ -922,6 +1036,8 @@ pub struct MapScope {
     pub shared: BTreeMap<String, ResourceOutputs>,
     /// Shared values, environment overrides already applied.
     pub values: BTreeMap<String, SharedValue>,
+    /// Every resource's direct dependencies, for selectors.
+    pub depends_on: BTreeMap<Descriptor, BTreeSet<Descriptor>>,
     /// Whether `${pod.<path>}` stays as written for the workload's driver to
     /// turn into a field reference. Only a driver that supports pod
     /// references, the Kubernetes workload driver, sets it.
@@ -978,6 +1094,38 @@ impl Scope for MapScope {
                         .map(|a| Lookup::Value(Value::String(a.to_string())))
                         .ok_or_else(|| format!("resource `{d}` has no cloud account")),
                 }
+            }
+            Expr::Select {
+                anchor,
+                ty,
+                class,
+                path,
+            } => {
+                let referrer = self
+                    .referrer
+                    .as_ref()
+                    .ok_or_else(|| "a selector needs a resource to read from".to_owned())?;
+                let implicit = self.implicit_types.contains(&anchor.ty);
+                let a = select_anchor(self.depends_on.keys(), anchor, referrer, implicit)?;
+                let mut items = Vec::new();
+                for d in self.depends_on.get(&a).into_iter().flatten() {
+                    if d == referrer || !selects(d, ty, class.as_ref()) {
+                        continue;
+                    }
+                    let outputs = self
+                        .resources
+                        .get(d)
+                        .ok_or_else(|| format!("resource `{d}` has no outputs yet"))?;
+                    match outputs.get(path)? {
+                        Lookup::Value(v) => items.push(v),
+                        Lookup::Secret(_) => {
+                            return Err(format!(
+                                "resource `{d}` has a secret there, and selectors list only plain outputs"
+                            ));
+                        }
+                    }
+                }
+                Ok(Lookup::Value(Value::Array(items)))
             }
             Expr::Externals { key, path } => self
                 .externals
@@ -1147,6 +1295,96 @@ mod tests {
             def("${resources.postgres-instance#modules.web.externals.db.outputs.host}").unwrap(),
             Resolved::Value(json!("db.internal"))
         );
+    }
+
+    #[test]
+    fn selectors_list_the_anchors_dependencies() {
+        let d = |s: &str| Descriptor::parse(s).unwrap();
+        let mut s = MapScope {
+            referrer: Some(d("aws-role.default#modules.web")),
+            ..MapScope::default()
+        };
+        let policy = |arn: &str| {
+            let mut o = ResourceOutputs::default();
+            o.values.insert("arn".into(), json!(arn));
+            o
+        };
+        s.resources
+            .insert(d("aws-policy.sqs#modules.web.externals.q"), policy("arn:q"));
+        s.resources.insert(
+            d("aws-policy.s3#modules.web.externals.files"),
+            policy("arn:files"),
+        );
+        s.depends_on.insert(
+            d("workload.kubernetes#modules.web"),
+            [
+                "aws-role.default#modules.web",
+                "aws-policy.sqs#modules.web.externals.q",
+                "aws-policy.s3#modules.web.externals.files",
+                "s3.default#modules.web.externals.files",
+            ]
+            .map(d)
+            .into(),
+        );
+        s.depends_on
+            .insert(d("aws-role.default#modules.web"), BTreeSet::new());
+        let resolve = |text: &str, scope: &MapScope| {
+            resolve_string(text, Dialect::Definition, scope, Sink::Plain, "test")
+        };
+        assert_eq!(
+            resolve("${resources.workload>aws-policy.outputs.arn}", &s).unwrap(),
+            Resolved::Value(json!(["arn:files", "arn:q"]))
+        );
+        assert_eq!(
+            resolve(
+                "${resources['workload.kubernetes>aws-policy.sqs'].outputs.arn}",
+                &s
+            )
+            .unwrap(),
+            Resolved::Value(json!(["arn:q"]))
+        );
+        assert_eq!(
+            resolve(
+                "${resources.workload>aws-policy.dynamodb-table.outputs.arn}",
+                &s
+            )
+            .unwrap(),
+            Resolved::Value(json!([]))
+        );
+        let e = resolve(
+            "${resources.workload#modules.api>aws-policy.outputs.arn}",
+            &s,
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("no `workload` resource `modules.api`"),
+            "{e}"
+        );
+        let e = resolve("${resources.workload>aws-policy#x.outputs.arn}", &s).unwrap_err();
+        assert!(e.to_string().contains("no ID"), "{e}");
+        let e = resolve("${resources.workload>aws-policy.guresid}", &s).unwrap_err();
+        assert!(e.to_string().contains("invalid placeholder syntax"), "{e}");
+        // Selectors are for driver inputs, not for picking an account.
+        let e = resolve_string(
+            "${resources.workload>aws-policy.outputs.arn}",
+            Dialect::DriverAccount,
+            &s,
+            Sink::Plain,
+            "driver_account",
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("only allowed in driver inputs"),
+            "{e}"
+        );
+        // Secret outputs are never listed.
+        let mut secret_policy = ResourceOutputs::default();
+        secret_policy.secrets.insert("arn".into(), secret("p"));
+        s.resources
+            .insert(d("aws-policy.sqs#modules.web.externals.q"), secret_policy);
+        let e = resolve("${resources.workload>aws-policy.outputs.arn}", &s).unwrap_err();
+        assert!(e.to_string().contains("only plain outputs"), "{e}");
     }
 
     #[test]

@@ -34,6 +34,12 @@ In `driver_inputs`, `provision.params` and `driver_account`, the orchestrator SH
 - **WHEN** a definition sets `driver_account: ${resources['config.default#aws-account'].account}`
 - **THEN** the driver receives credentials for the cloud account of that config resource
 
+In driver inputs, a selector `${resources.<anchor>><type>[.<class>].outputs.<path>}` SHALL resolve to the list of that output of every `<type>` resource (of `<class>`, when given) the anchor resource depends on directly, ordered by descriptor. The anchor takes the referencing resource's ID when it names none and matches any class when it names none; it SHALL name exactly one resource of the graph. The resource using the selector SHALL depend on every resource listed. Selectors SHALL list only plain outputs, and SHALL be refused in `provision.params`.
+
+#### Scenario: Policies a workload uses
+- **WHEN** a workload co-provisions an `aws-role` it depends on, whose definition sets `policy_arns: ${resources.workload>aws-policy.outputs.arn}`, and the workload's table and bucket co-provision `aws-policy` resources with `match_dependents`
+- **THEN** the role is provisioned after both policies and receives both ARNs as a list, and the workload after the role
+
 ### Requirement: Type and secret propagation
 
 A string that is exactly one placeholder SHALL take the referenced value's JSON type. A string mixing text and placeholders SHALL insert strings raw and other values as JSON. Any string containing a secret output SHALL be treated as a secret and SHALL only be allowed in `driver_inputs.secrets`, workload secret variables, or secret files.

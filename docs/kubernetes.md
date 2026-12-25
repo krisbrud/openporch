@@ -218,6 +218,9 @@ You need:
 - an EKS cluster in the platform's region whose authentication mode is `API`
   or `API_AND_CONFIG_MAP`, with nodes that use the cluster security group, as
   managed node groups do, and that can pull from Docker Hub;
+- the EKS Pod Identity Agent on the cluster, which gives each workload's pods
+  its IAM role: the `eks-pod-identity-agent` add-on, which the platform
+  installs with `pod_identity_agent = true`, or EKS Auto Mode;
 - Kubernetes access to it for yourself, to look at what runs;
 - the cluster's VPC ID and subnets, in at least two availability zones, for
   the database.
@@ -230,8 +233,9 @@ You need:
 
    ```hcl
    eks = {
-     cluster_name      = "sandbox"
-     security_group_id = "sg-0abc..."   # the cluster security group
+     cluster_name       = "sandbox"
+     security_group_id  = "sg-0abc..."   # the cluster security group
+     pod_identity_agent = true           # unless the cluster runs it already
    }
    database = {
      vpc_id     = "vpc-0abc..."           # the cluster's VPC
@@ -283,7 +287,9 @@ You need:
    curl http://localhost:8080/
    ```
 
-   It answers with its greeting, the bucket's name and `"database": "ok"`.
+   It answers with its greeting, the bucket's name, `"database": "ok"` and
+   `"storage": "ok"`, once it has written an object to the bucket with its own
+   role.
 
 5. **Clean up.** Delete the environment, acknowledging each deletion its
    preview lists, then the namespace, which openporch keeps:
@@ -297,8 +303,33 @@ You need:
    Deleting the database keeps a final snapshot, which is billed until you
    delete it.
 
-Pods get no AWS credentials from openporch in this release: the bucket's
-access policy is created, but nothing attaches it to the pod. See
+## AWS access for pods
+
+On EKS, each workload's pods can get an IAM role with the policies its
+resources co-provision, as a Lambda function's execution role has them. The
+[reference platform](../examples/aws-platform/README.md#kubernetes-on-eks) does
+it with two more definitions:
+
+- the workload definition co-provisions a `k8s-service-account` with
+  `is_dependent`, so the workload waits for it. That resource returns a
+  ServiceAccount named after the workload and sets it on the pod spec, as
+  [manifests](drivers/kubernetes.md#manifests-from-resources);
+- the ServiceAccount reads the `arn` of an `aws-role`, which
+  [`examples/modules/eks-pod-role`](../examples/modules/eks-pod-role)
+  provisions: a role that only EKS Pod Identity may assume, with a Pod
+  Identity association for that ServiceAccount. Its definition lists the
+  workload's policies with a selector:
+
+```hcl
+policy_arns = "$${resources.workload>aws-policy.outputs.arn}"
+```
+
+`${resources.<anchor>><type>[.<class>].outputs.<name>}` lists the output of
+every `<type>` resource the anchor depends on directly; here the anchor is
+the workload with the role's own ID (see
+[selectors](api.md#selectors)). Since the ServiceAccount comes after the role
+and its association, a pod has its credentials when it starts. The cluster
+needs the EKS Pod Identity Agent. See
 [AWS permissions](../examples/web-container/README.md#aws-permissions).
 
 `just e2e-eks` runs these steps against a real cluster and checks each one;

@@ -1,15 +1,23 @@
-"""A small web server that reports whether it can sign in to its database.
+"""A small web server that reports whether it can sign in to its database and
+write to its bucket.
 
 It uses the Python standard library alone, so it runs on the stock
 `python:3.13-alpine` image with this file mounted from a ConfigMap; no image needs
 building. It speaks just enough of the PostgreSQL protocol to sign in:
 TLS when the server offers it, then SCRAM-SHA-256, MD5 or a plain password.
+It writes and reads back an object, `openporch-check/<pod name>.txt`, in the
+bucket with credentials from EKS Pod Identity, signing the S3 requests itself
+(Signature Version 4), at most once a minute once it worked.
 
-Settings come from the environment: PORT, GREETING, BUCKET, and the libpq
-variables PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD.
+Settings come from the environment: PORT, GREETING, BUCKET, BUCKET_REGION, the
+libpq variables PGHOST, PGPORT, PGDATABASE, PGUSER and PGPASSWORD, and the
+AWS_CONTAINER_CREDENTIALS_FULL_URI and AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+that EKS Pod Identity sets. AWS_ENDPOINT_URL_S3, as the AWS SDKs read it, points
+the bucket requests at another endpoint, path-style.
 
-  GET /        {"greeting", "bucket", "database": "ok" or why not}
-  GET /health  200 when the database accepts the sign-in, 503 otherwise
+  GET /        {"greeting", "bucket", "database", "storage": "ok" or why not}
+  GET /health  200 when the database accepts the sign-in and the bucket the
+               write, 503 otherwise
 """
 
 import base64
@@ -23,13 +31,27 @@ import ssl
 import struct
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHECK_EVERY = 5.0
+# Each storage check writes an object, which S3 bills.
+STORAGE_CHECK_EVERY = 60.0
 TIMEOUT = 5.0
+# Each pod writes its own object, so pods never read back another's.
+CHECK_KEY = f"openporch-check/{socket.gethostname()}.txt"
+# The Pod Identity endpoint is on the node's link-local address, never behind
+# a proxy.
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 _lock = threading.Lock()
 _last = (0.0, "not checked yet")
+_storage_lock = threading.Lock()
+_storage_last = (0.0, "not checked yet")
+_credentials = None
 
 
 class DatabaseError(Exception):
@@ -168,11 +190,126 @@ def database_status():
         return status
 
 
+class StorageError(Exception):
+    pass
+
+
+def credentials():
+    """The pod's AWS credentials from EKS Pod Identity, fetched again five
+    minutes before they expire."""
+    global _credentials
+    if _credentials and _credentials["expires"] - time.time() > 300:
+        return _credentials
+    uri = os.environ.get("AWS_CONTAINER_CREDENTIALS_FULL_URI", "")
+    if not uri:
+        raise StorageError(
+            "no AWS credentials: AWS_CONTAINER_CREDENTIALS_FULL_URI is not set, "
+            "so EKS Pod Identity gave this pod no role"
+        )
+    request = urllib.request.Request(uri)
+    token_file = os.environ.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+    if token_file:
+        with open(token_file, encoding="utf-8") as f:
+            request.add_header("Authorization", f.read().strip())
+    with _direct.open(request, timeout=TIMEOUT) as response:
+        body = json.load(response)
+    expires = datetime.fromisoformat(body["Expiration"].replace("Z", "+00:00"))
+    _credentials = {
+        "key": body["AccessKeyId"],
+        "secret": body["SecretAccessKey"],
+        "token": body.get("Token", ""),
+        "expires": expires.timestamp(),
+    }
+    return _credentials
+
+
+def _hmac(key, text):
+    return hmac.digest(key, text.encode(), "sha256")
+
+
+def s3_request(method, key, body=b""):
+    """Sends one signed request for `key` in the bucket and returns the
+    response body."""
+    bucket = os.environ.get("BUCKET", "")
+    region = os.environ.get("BUCKET_REGION", "")
+    if not bucket or not region:
+        raise StorageError("BUCKET or BUCKET_REGION is not set")
+    creds = credentials()
+    endpoint = os.environ.get("AWS_ENDPOINT_URL_S3", "")
+    if endpoint:
+        parts = urllib.parse.urlsplit(endpoint)
+        scheme, host = parts.scheme, parts.netloc
+        path = f"{parts.path.rstrip('/')}/{bucket}/{key}"
+    else:
+        scheme, host, path = "https", f"{bucket}.s3.{region}.amazonaws.com", f"/{key}"
+    path = urllib.parse.quote(path, safe="/-_.~")
+    now = datetime.now(timezone.utc)
+    stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    payload = hashlib.sha256(body).hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+    if creds["token"]:
+        headers["x-amz-security-token"] = creds["token"]
+    signed = ";".join(sorted(headers))
+    canonical = "\n".join(
+        [method, path, ""]
+        + [f"{name}:{headers[name]}" for name in sorted(headers)]
+        + ["", signed, payload]
+    )
+    scope = f"{day}/{region}/s3/aws4_request"
+    to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()]
+    )
+    key_bytes = ("AWS4" + creds["secret"]).encode()
+    for part in (day, region, "s3", "aws4_request"):
+        key_bytes = _hmac(key_bytes, part)
+    signature = hmac.digest(key_bytes, to_sign.encode(), "sha256").hex()
+    headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={creds['key']}/{scope}, "
+        f"SignedHeaders={signed}, Signature={signature}"
+    )
+    del headers["host"]
+    request = urllib.request.Request(
+        f"{scheme}://{host}{path}", data=body if method == "PUT" else None,
+        method=method, headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return response.read()
+    except urllib.error.HTTPError as e:
+        # S3 says why in an XML `Code`, which holds nothing secret.
+        text = e.read().decode(errors="replace")
+        code = text.split("<Code>", 1)[-1].split("</Code>", 1)[0] if "<Code>" in text else ""
+        raise StorageError(f"S3 answered {e.code} {code}".strip()) from None
+
+
+def storage_status():
+    """`ok` once an object written to the bucket reads back the same, or why
+    not; checked at most every few seconds."""
+    global _storage_last
+    with _storage_lock:
+        checked, status = _storage_last
+        if status == "ok" and time.monotonic() - checked < STORAGE_CHECK_EVERY:
+            return status
+        if status != "ok" and time.monotonic() - checked < CHECK_EVERY:
+            return status
+        try:
+            written = f"checked at {time.time():.0f}".encode()
+            s3_request("PUT", CHECK_KEY, written)
+            if s3_request("GET", CHECK_KEY) != written:
+                raise StorageError("the object read back differs")
+            status = "ok"
+        except Exception as e:  # noqa: BLE001 - any failure is reported, not raised
+            status = f"cannot write to the bucket: {type(e).__name__}: {e}"
+        _storage_last = (time.monotonic(), status)
+        return status
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
-            status = database_status()
-            self._json(200 if status == "ok" else 503, {"database": status})
+            status = {"database": database_status(), "storage": storage_status()}
+            ok = all(v == "ok" for v in status.values())
+            self._json(200 if ok else 503, status)
         elif self.path == "/":
             self._json(
                 200,
@@ -180,6 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                     "greeting": os.environ.get("GREETING", "Hello"),
                     "bucket": os.environ.get("BUCKET", ""),
                     "database": database_status(),
+                    "storage": storage_status(),
                 },
             )
         else:

@@ -192,23 +192,31 @@ grep -qF "must start with a letter" "$work/db-plan.log" || { cat "$work/db-plan.
 
 echo "== the eks variant plans, and the server accepts its Kubernetes definitions"
 # The emulator has no EKS, so the access entry is planned, not applied.
-eks_vars=("${db_vars[@]}" -var 'eks={cluster_name="sandbox",security_group_id="sg-0123456789abcdef0"}')
+eks_vars=("${db_vars[@]}" -var 'eks={cluster_name="sandbox",security_group_id="sg-0123456789abcdef0",pod_identity_agent=true}')
 tofu plan -no-color -input=false "${eks_vars[@]}" >"$work/eks-plan.log" || { cat "$work/eks-plan.log" >&2; fail "the eks variant does not plan"; }
 for address in 'aws_iam_role_policy.eks[0]' 'aws_eks_access_entry.openporch[0]' 'aws_eks_access_policy_association.openporch[0]' \
   'aws_vpc_security_group_ingress_rule.eks_databases[0]' 'openporch_resource_definition.eks_cluster[0]' \
-  'openporch_resource_definition.namespace[0]' 'openporch_resource_definition.kubernetes[0]'; do
+  'openporch_resource_definition.namespace[0]' 'openporch_resource_definition.kubernetes[0]' \
+  'aws_eks_addon.pod_identity_agent[0]' 'openporch_resource_definition.service_account[0]' \
+  'openporch_resource_definition.pod_role[0]'; do
   grep -qF "# $address will be created" "$work/eks-plan.log" || { cat "$work/eks-plan.log" >&2; fail "the eks variant does not create $address"; }
 done
-# The namespace and workload definitions need no EKS, so they are applied:
+# The namespace, workload, ServiceAccount and pod role definitions need no
+# EKS, so they are applied:
 # the server checks their driver inputs when they are written. The cluster's
 # definition waits for the access entry, so it is checked below.
 applying=1
 tofu apply -no-color -input=false -auto-approve "${eks_vars[@]}" \
   -target 'openporch_resource_definition_criteria.namespace[0]' \
   -target 'openporch_resource_definition_criteria.kubernetes[0]' \
+  -target 'openporch_resource_definition_criteria.service_account[0]' \
+  -target 'openporch_resource_definition_criteria.pod_role[0]' \
   -target 'openporch_cloud_account.aws' >"$work/eks-apply.log" 2>&1 ||
   { cat "$work/eks-apply.log" >&2; fail "the server refused the eks variant's Kubernetes definitions"; }
 [ "$(api resources/defs/kubernetes-workload | jq -r .driver_type)" = openporch/kubernetes ] || fail "no kubernetes-workload definition"
+pod_role=$(api resources/defs/eks-pod-role) || fail "no eks-pod-role definition"
+[ "$(jq -r .driver_inputs.values.variables.policy_arns <<<"$pod_role")" = '${resources.workload>aws-policy.outputs.arn}' ] ||
+  fail "the pod role does not list the workload's policies: $pod_role"
 # The cluster's definition, as planned, is posted by hand: the server checks
 # its inputs without calling EKS.
 tofu plan -no-color -input=false -out "$work/eks.plan" "${eks_vars[@]}" >/dev/null || fail "the eks variant does not plan"

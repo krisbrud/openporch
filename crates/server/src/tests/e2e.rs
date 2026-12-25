@@ -1622,7 +1622,26 @@ async fn the_example_web_container_deploys_on_kubernetes_from_either_form() {
                        "ca_data": "${resources.k8s-cluster.outputs.ca_data}",
                        "namespace": "${resources.k8s-namespace.outputs.namespace}"},
                    "secrets": {"token": "${resources.k8s-cluster.outputs.token}"}},
+               "provision": {"k8s-service-account.default": {"is_dependent": true}},
                "criteria": [{"class": "kubernetes"}]}),
+        // Like examples/aws-platform, the workload's ServiceAccount reads the
+        // workload's role, which lists the workload's policies; here it also
+        // outputs the role's ARN, to check it came after the role.
+        json!({"id": "k8s-service-account", "type": "k8s-service-account",
+               "driver_type": "openporch/template",
+               "driver_inputs": {"values": {
+                   "workload": "${context.res.id}",
+                   "role": "${resources.aws-role.outputs.arn}",
+                   "templates": {
+                       "init": "name: \"{{ driver.values.workload | replace('modules.', '') }}\"",
+                       "outputs": "name: \"{{ init.name }}\"\nrole: \"{{ driver.values.role }}\""}}},
+               "criteria": [{}]}),
+        json!({"id": "eks-pod-role", "type": "aws-role", "driver_type": "openporch/echo",
+               "driver_inputs": {"values": {
+                   "arn": "arn:aws:iam::111122223333:role/openporch/openporch-${context.res.guresid}",
+                   "namespace": "${resources.k8s-namespace.outputs.namespace}",
+                   "policy_arns": "${resources.workload>aws-policy.outputs.arn}"}},
+               "criteria": [{}]}),
         json!({"id": "postgres", "type": "postgres", "driver_type": "openporch/template",
                "driver_inputs": postgres(5432), "criteria": [{}]}),
         json!({"id": "s3", "type": "s3", "driver_type": "openporch/echo",
@@ -1683,6 +1702,17 @@ async fn the_example_web_container_deploys_on_kubernetes_from_either_form() {
         dev["k8s-namespace.default#k8s-namespace"]["outputs"]["namespace"],
         "shop-development"
     );
+    // The role lists the bucket's policy, and the ServiceAccount, named
+    // after the workload, comes after the role.
+    let role = &dev["aws-role.default#modules.web-container"]["outputs"];
+    assert_eq!(
+        role["policy_arns"],
+        json!([dev["aws-policy.s3#modules.web-container.externals.files"]["outputs"]["arn"]])
+    );
+    assert_eq!(role["namespace"], "shop-development");
+    let account = &dev["k8s-service-account.default#modules.web-container"]["outputs"];
+    assert_eq!(account["name"], "web-container");
+    assert_eq!(account["role"], role["arn"]);
     let variables = &specs[0]["containers"]["web"]["variables"];
     assert_eq!(variables["PGHOST"], "db.internal");
     assert_eq!(variables["PGPORT"], 5432);

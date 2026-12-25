@@ -15,7 +15,9 @@ use crate::ids::{
     AppId, ClassId, DefinitionId, Descriptor, EnvId, EnvTypeId, OrgId, ResId, ResourceTypeId,
 };
 use crate::model::{ResourceContext, ResourceDefinition};
-use crate::placeholder::{Dialect, Expr, PlaceholderError, ResourceRef, collect_placeholders};
+use crate::placeholder::{
+    Dialect, Expr, PlaceholderError, ResourceRef, collect_placeholders, select_anchor, selects,
+};
 use crate::sets::DeploymentSet;
 
 /// Everything graph construction needs.
@@ -96,6 +98,14 @@ pub enum GraphError {
         /// The other request path.
         second: String,
     },
+    /// A selector's anchor names no single resource of the graph.
+    #[error("{path}: {reason}")]
+    Selector {
+        /// Where the selector is.
+        path: String,
+        /// Why it names no resource.
+        reason: String,
+    },
     /// The graph has a cycle.
     #[error("dependency cycle: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(" -> "))]
     Cycle(Vec<Descriptor>),
@@ -160,8 +170,20 @@ struct CoProvision {
     match_dependents: bool,
 }
 
+/// A selector in a definition's inputs, listing dependencies of `anchor`
+/// for the resource `from`.
+#[derive(Debug, Clone)]
+struct Selector {
+    from: Descriptor,
+    path: String,
+    anchor: ResourceRef,
+    ty: ResourceTypeId,
+    class: Option<ClassId>,
+}
+
 struct Builder<'a> {
     input: GraphInput<'a>,
+    selectors: Vec<Selector>,
     nodes: BTreeMap<Descriptor, Node>,
     /// The request that fixed each node's params, for conflict messages.
     explicit: BTreeMap<Descriptor, (String, String)>,
@@ -177,6 +199,7 @@ pub fn build_graph(input: GraphInput<'_>) -> Result<ResourceGraph, GraphError> {
         explicit: BTreeMap::new(),
         queue: VecDeque::new(),
         co: BTreeSet::new(),
+        selectors: Vec::new(),
     };
     let base_env = Descriptor::new(
         ty("base-env"),
@@ -245,7 +268,7 @@ pub fn build_graph(input: GraphInput<'_>) -> Result<ResourceGraph, GraphError> {
     while let Some(d) = b.queue.pop_front() {
         b.expand(&d)?;
     }
-    b.match_dependents();
+    b.link()?;
     let layers = topological_layers(&b.nodes)?;
     Ok(ResourceGraph {
         nodes: b.nodes,
@@ -407,10 +430,41 @@ impl Builder<'_> {
         }
         let path = |loc: &str| format!("definition `{}` {loc} for `{d}`", def.id);
         for (loc, _, expr) in found {
-            if let Expr::Resource { target, .. } = expr {
-                let to = self.resolve_ref(&target, d);
-                self.request(&to, &path(&loc), None)?;
-                self.edge(d, &to);
+            match expr {
+                Expr::Resource { target, .. } => {
+                    let to = self.resolve_ref(&target, d);
+                    self.request(&to, &path(&loc), None)?;
+                    self.edge(d, &to);
+                }
+                Expr::Select {
+                    anchor, ty, class, ..
+                } => {
+                    // A misspelt type or class would list nothing, and the
+                    // resource would quietly get less than it needs.
+                    if self.resource_type(&ty).is_none() {
+                        return Err(GraphError::UnknownType {
+                            path: path(&loc),
+                            ty,
+                        });
+                    }
+                    if let Some(c) = &class
+                        && !self.input.classes.contains(&ty, c)
+                    {
+                        return Err(GraphError::MissingClass {
+                            path: path(&loc),
+                            ty,
+                            class: c.clone(),
+                        });
+                    }
+                    self.selectors.push(Selector {
+                        from: d.clone(),
+                        path: path(&loc),
+                        anchor,
+                        ty,
+                        class,
+                    });
+                }
+                _ => {}
             }
         }
         for (key, prov) in &def.provision {
@@ -434,12 +488,21 @@ impl Builder<'_> {
                 collect_placeholders(&params, Dialect::Definition, &format!("{loc}.params"))
                     .map_err(perr)?
             {
-                if let Expr::Resource { target, .. } = expr {
-                    let to = self.resolve_ref(&target, d);
-                    self.request(&to, &path(&ploc), None)?;
-                    if to != co {
-                        self.edge(&co, &to);
+                match expr {
+                    Expr::Resource { target, .. } => {
+                        let to = self.resolve_ref(&target, d);
+                        self.request(&to, &path(&ploc), None)?;
+                        if to != co {
+                            self.edge(&co, &to);
+                        }
                     }
+                    Expr::Select { .. } => {
+                        return Err(GraphError::Selector {
+                            path: path(&ploc),
+                            reason: "selectors are only allowed in driver inputs".to_owned(),
+                        });
+                    }
+                    _ => {}
                 }
             }
             self.co.insert(CoProvision {
@@ -453,6 +516,36 @@ impl Builder<'_> {
 
     fn resolve_ref(&self, target: &ResourceRef, referrer: &Descriptor) -> Descriptor {
         target.resolve(referrer, self.is_implicit(&target.ty))
+    }
+
+    /// Adds the edges co-provisioning with `match_dependents` and selectors
+    /// imply, until neither adds one: a resource with a selector depends on
+    /// every resource the selector lists.
+    fn link(&mut self) -> Result<(), GraphError> {
+        loop {
+            self.match_dependents();
+            let mut added = false;
+            for s in self.selectors.clone() {
+                let implicit = self.is_implicit(&s.anchor.ty);
+                let anchor = select_anchor(self.nodes.keys(), &s.anchor, &s.from, implicit)
+                    .map_err(|reason| GraphError::Selector {
+                        path: s.path.clone(),
+                        reason,
+                    })?;
+                let listed: Vec<Descriptor> = self.nodes[&anchor]
+                    .depends_on
+                    .iter()
+                    .filter(|d| **d != s.from && selects(d, &s.ty, s.class.as_ref()))
+                    .cloned()
+                    .collect();
+                for d in listed {
+                    added |= self.edge(&s.from, &d);
+                }
+            }
+            if !added {
+                return Ok(());
+            }
+        }
     }
 
     /// With `match_dependents`, every consumer of the source also waits for the

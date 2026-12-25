@@ -207,6 +207,11 @@ cluster to accept access entries (authentication mode `API` or
   - an access entry that makes the role a cluster administrator
     (`AmazonEKSClusterAdminPolicy`), since openporch creates each
     environment's namespace;
+  - Pod Identity association rights on the cluster, and `iam:PassRole` to
+    `pods.eks.amazonaws.com` for the roles under `/openporch/`;
+  - with `pod_identity_agent = true`, the `eks-pod-identity-agent` add-on,
+    which gives pods their roles. Leave it unset if the cluster runs the agent
+    already or uses EKS Auto Mode;
   - with `database` too, and `security_group_id` naming the cluster security
     group, which EKS gives its managed nodes, a rule that lets pods reach the
     PostgreSQL instances. The database VPC must be the cluster's.
@@ -216,15 +221,18 @@ cluster to accept access entries (authentication mode `API` or
 | --- | --- | --- | --- |
 | `eks-cluster` | `k8s-cluster` | every `k8s-cluster` | [`openporch/k8s-cluster-eks`](../../docs/drivers/k8s-cluster.md#openporchk8s-cluster-eks) with the cloud account `aws`: the endpoint, CA and a fresh token |
 | `k8s-namespace` | `k8s-namespace` | every `k8s-namespace` | `openporch/template`: `<app>-<env>` |
-| `kubernetes-workload` | `workload` | class `kubernetes` | `openporch/kubernetes` on that cluster and namespace |
+| `kubernetes-workload` | `workload` | class `kubernetes` | `openporch/kubernetes` on that cluster and namespace; co-provisions the workload's ServiceAccount, which the workload waits for |
+| `k8s-service-account` | `k8s-service-account` | every `k8s-service-account` | `openporch/template`: a ServiceAccount named after the workload, set on its pods, after its role |
+| `eks-pod-role` | `aws-role` | every `aws-role` | [`examples/modules/eks-pod-role`](../modules/eks-pod-role): an IAM role with the workload's policies, given to its ServiceAccount through EKS Pod Identity |
 
 No credential for the cluster is stored: the token is minted with the
 platform's role before each change, deletion and status read. The cluster and
 namespace resources enter an environment's graph only through the
 `kubernetes-workload` definition, so environments of Lambda workloads never
 see them. Dependencies such as `postgres` and `s3` use the same definitions as
-for functions. Their access policies are created too, but pods get no AWS
-credentials from openporch; see
+for functions. Their access policies are attached to the workload's own role,
+as to a function's execution role: the role's definition lists them with the
+selector `${resources.workload>aws-policy.outputs.arn}`. See
 [`examples/web-container`](../web-container#aws-permissions), the reference
 Kubernetes workload.
 
